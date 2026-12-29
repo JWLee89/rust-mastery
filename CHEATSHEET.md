@@ -152,7 +152,7 @@ consumer pulls.
 | `sum`, `product`, `count`, `min`, `max`, `min_by_key`, `max_by_key`, `min_by`, `max_by` | aggregates (`max_by_key` returns the **last** max; `min_by_key` the first) |
 | `fold(init, f)`, `reduce(f)`, `try_fold`, `try_for_each`, `for_each` | general folds (`try_*` short-circuit on `Err`/`None`) |
 | `any`, `all`, `find`, `find_map`, `position`, `rposition`, `last`, `nth` | searches (short-circuit) |
-| `partition(p)`, `unzip()`, `max_by(|a, b| a.total_cmp(b))` | split, unpair, float max |
+| `partition(p)`, `unzip()`, `max_by(\|a, b\| a.total_cmp(b))` | split, unpair, float max |
 
 Slice-only: `windows(n)`, `chunks(n)`, `chunks_exact(n)`, `as_chunks::<N>()`, `split(p)`,
 `sort_unstable()`, `sort_by_key(f)`, `sort_unstable_by(|a, b| b.cmp(a))`, `binary_search(&x)`,
