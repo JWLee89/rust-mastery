@@ -1,0 +1,14 @@
+[workspace]
+resolver = "3"
+members = ["kata","modules/*/exercises", "modules/*/solutions"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+publish = false
+
+[profile.release]
+debug = 1 # keep symbols so samply / flamegraph / Instruments can read stacks
+
+[profile.bench]
+debug = 1

@@ -1,0 +1,14 @@
+[package]
+name = "m04-solutions"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+# The exercises crate also has `src/bin/mgrep_args.rs`. Binaries from both packages land in the same
+# target/debug/ directory, so the solution binary gets a distinct name to avoid an output-filename
+# collision (cargo issue #6313) when building the whole workspace.
+[[bin]]
+name = "mgrep_args_solution"
+path = "src/bin/mgrep_args.rs"
