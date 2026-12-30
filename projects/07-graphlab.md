@@ -227,7 +227,7 @@ lonely                  # a node with no edges
 
 ### Representations
 
-**R4.** `Graph`: `Vec<Vec<Edge>>` adjacency lists + interned names (`Vec<String>` and a `HashMap<String, NodeId>`); undirected edges are stored in both directions.
+**R4.** `Graph`: `Vec<Vec<Edge>>` adjacency lists + interned names (`Vec<String>` and a `HashMap<String, NodeId>`); undirected edges are stored in both directions, except an undirected **self loop**, which is stored once (so `edges()` and degree counts do not double it). `edges()` reports each undirected edge exactly once, as `(u, edge)` with `u <= edge.to`, in ascending `u` and then insertion order.
 **R5.** `MatrixGraph`: flat `Vec<Option<u64>>` of `n*n` (row-major). Conversion `MatrixGraph::from(&Graph)`; for multigraphs keep the minimum weight.
 **R6.** Both implement `trait GraphView { fn node_count(&self) -> usize; fn neighbors(&self, n: NodeId) -> impl Iterator<Item = Edge>; }`.
 Every algorithm below is generic over `G: GraphView` unless the milestone says otherwise.
@@ -239,15 +239,37 @@ Every algorithm below is generic over `G: GraphView` unless the milestone says o
 iterative (identical order), and a lazy iterator. Neighbor visit order is *edge insertion order* in all of them (the iterative version has a classic trap here).
 **R8 — Dijkstra.** `dijkstra(g, src, weight) -> ShortestPaths` where `weight: impl Fn(Edge) -> Option<u64>` maps an edge to its effective cost, or `None` to forbid it. `ShortestPaths { dist: Vec<Option<u64>>, prev: Vec<Option<NodeId>> }` with `path_to(dst)`.
 Lazy deletion (skip stale heap entries); each node settled once.
-**R9 — Topological sort.** `toposort(g) -> Result<Vec<NodeId>, Cycle>` where `Cycle(Vec<NodeId>)` is an actual cycle `[a, b, c, a]`, not just "a cycle exists". Deterministic: ties broken by smaller `NodeId`.
+**R9 — Topological sort.** `toposort(g) -> Result<Vec<NodeId>, Cycle>` where `Cycle(Vec<NodeId>)` is an actual cycle `[a, b, c, a]`, not just "a cycle exists". Deterministic: ties broken by smaller `NodeId`. The reported cycle follows edge direction and is rotated to start at its smallest `NodeId`, so CLI output is reproducible (in `deps.gl` below that gives `build -> test -> lint -> build`, with `build` interned first). An undirected graph has a 2-cycle on every edge, so `toposort` on one returns `Err`.
 **R10 — Union-find.** `UnionFind::{new, find, union, same, component_count}` with path compression and union by size.
 `connected_components(g: &Graph) -> Vec<Vec<NodeId>>` for undirected graphs using it.
-**R11 — MST.** `kruskal(&Graph) -> Forest { edges: Vec<(NodeId, NodeId, u64)>, total: u64 }` (a spanning *forest* for disconnected inputs). Prim's algorithm with a heap as a second implementation used as oracle.
-**R12 — SCC.** `scc(g) -> Vec<Vec<NodeId>>` (Tarjan *or* Kosaraju; do the other as an oracle), components in reverse topological order of the condensation.
+**R11 — MST.** `kruskal(&Graph) -> Forest { edges: Vec<(NodeId, NodeId, u64)>, total: u64 }` (a spanning *forest* for disconnected inputs). Sort the `edges()` list by weight with a *stable* sort, so equal-weight ties resolve in `edges()` order and the CLI output is deterministic; Prim only has to agree on `total`. `kruskal` and `components` ignore edge direction, so on a directed `Graph` they compute the weakly-connected / underlying-undirected answer (CLI `stats` reports weakly-connected components for directed files). Prim's algorithm with a heap as a second implementation used as oracle.
+**R12 — SCC.** `scc(g) -> Vec<Vec<NodeId>>` (Tarjan *or* Kosaraju; do the other as an oracle), components in reverse topological order of the condensation. For reproducible CLI output, run Tarjan's outer loop over nodes in `NodeId` order, visit neighbors in insertion order, and sort the members of each component by `NodeId`; the oracle comparison is between *sorted sets of sorted components*, since Kosaraju may emit incomparable components in a different order.
 
 ### CLI
 
-**R13.** `graphlab FILE <cmd> [args]` with commands `stats`, `bfs SRC`, `dfs SRC`, `path SRC DST`, `topo`, `scc`, `mst`, `components`, `dot`. Names, not ids, in all input and output. Exit code 0 on success, 1 if the algorithm reports "no path"/"cycle", 2 for usage or load errors.
+**R13.** `graphlab FILE <cmd> [args]` with commands `stats`, `bfs SRC`, `dfs SRC`, `path SRC DST`, `topo`, `scc`, `mst`, `components`, `dot`. Names, not ids, in all input and output. `max-degree` is the longest adjacency list (out-degree for directed files); ties go to the smaller `NodeId`. Exit code 0 on success, 1 if the algorithm reports "no path"/"cycle", 2 for usage or load errors.
+
+Sample files used below (save them as `roads.gl` and `deps.gl` for your golden tests):
+
+```text
+# roads.gl
+graph undirected
+a -- c 1
+c -- b 2
+b -- d 4
+a -- b 7
+c -- d 20
+a -- c 5
+e
+```
+
+```text
+# deps.gl
+graph directed
+build -> test
+test -> lint
+lint -> build
+```
 
 ```text
 $ graphlab roads.gl path a d
@@ -257,7 +279,7 @@ error: cycle: build -> test -> lint -> build
 $ echo $?
 1
 $ graphlab roads.gl stats
-nodes: 5  edges: 6  directed: false  components: 2  max-degree: 3 (node c)
+nodes: 5  edges: 6  directed: false  components: 2  max-degree: 4 (node c)
 ```
 
 ## Milestones
@@ -415,9 +437,9 @@ A struct holds `index: Vec<Option<u32>>`, `low: Vec<u32>`, `on_stack: Vec<bool>`
 * `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` all clean.
 * Parser tests for every `ParseError` kind with exact line numbers; Windows line endings accepted; empty file rejected with `MissingHeader`.
 * Hand-written LCG generates 500+ random graphs (sizes 0..40, density varied) for each oracle comparison: Dijkstra vs Bellman-Ford; Kruskal vs Prim totals; Tarjan vs Kosaraju component sets (compare as sorted sets); iterative vs recursive DFS orders; topo property (`pos[u] < pos[v]` for every edge) and cycle validity (every consecutive pair is an edge).
-* Edge cases: empty graph; single node; self-loop (topo reports a cycle `[a, a]`); disconnected graph (BFS distances `None`, MST is a forest); zero-weight edges; parallel edges with different weights; `u64` weights near `u64::MAX` do not wrap (document behavior).
+* Integration tests cannot construct `NodeId` (private field): obtain ids from `intern`/`nodes()`. Edge cases: empty graph; single node; self-loop (topo reports a cycle `[a, a]`); disconnected graph (BFS distances `None`, MST is a forest); zero-weight edges; parallel edges with different weights; `u64` weights near `u64::MAX` do not wrap (document behavior).
 * A 1,000,000-node path graph: iterative DFS and `Bfs` complete; the recursive DFS is run inside `std::thread::Builder::new().stack_size(..)` in a test marked `#[ignore]` with a comment recording what stack size it needed on your machine.
-* Allocation test: install a counting `#[global_allocator]` in a test binary; iterating `neighbors` over a whole graph performs **zero** allocations; Dijkstra on a 10^5-node graph allocates O(V) times, not O(E).
+* Allocation test: install a counting `#[global_allocator]` in its **own** integration-test file (`tests/alloc.rs`) containing a single `#[test]` (or count per-thread with a `thread_local!`), because the allocator is process-global and any other test running in parallel threads would inflate the count; iterating `neighbors` over a whole graph performs **zero** allocations; Dijkstra on a 10^5-node graph allocates O(V) times, not O(E).
 * Release mode: Dijkstra on 10^5 nodes / 5·10^5 edges under one second on a laptop (record the number in DESIGN.md).
 * `grep -rn 'clone()' src/algo` prints nothing; `grep -rnE 'unwrap\(|expect\(' src/` prints only lines with an `// invariant:` comment.
 

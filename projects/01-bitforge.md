@@ -162,7 +162,7 @@ Crate layout: `src/lib.rs` (modules below), `src/main.rs` (CLI only; thin), `tes
 
 **R1 — primitives (`prim.rs`).** All operate on `u64` with an explicit logical `width` in `1..=64`; any bits above `width` in the input are ignored.
 - `mask(width) -> u64` (careful with `width == 64`).
-- `popcount(x) -> u32` by the loop of your choice, plus a second implementation using the "clear lowest set bit" identity `x & (x - 1)`; both must agree on all `u16` inputs.
+- `popcount(x) -> u32` (no `width`: it counts all 64 bits; callers mask first) by the loop of your choice, plus a second implementation using the "clear lowest set bit" identity `x & (x - 1)`; both must agree on all `u16` inputs.
 - `leading_zeros(x, width)`, `trailing_zeros(x, width)` (for `x == 0` they return `width`).
 - `rotate_left(x, n, width)`, `rotate_right(x, n, width)`; `n` may exceed `width` (reduce it).
 - `reverse_bits(x, width)`.
@@ -173,25 +173,31 @@ Crate layout: `src/lib.rs` (modules below), `src/main.rs` (CLI only; thin), `tes
 - `apply(op, a, b, mode)` for `Op::{Add, Sub, Mul}` and `Mode::{Wrapping, Checked, Saturating}`. Widths and signs must match, otherwise `ArithError::Mismatch`.
 - `Checked` returns `Err(ArithError::Overflow { op, lhs, rhs })` carrying enough context to print a message.
 - Results are bit-for-bit identical to std's `wrapping_*`, `checked_*`, `saturating_*` for `u8, i8, u16, i16, u32, i32, u64, i64` (the tests prove it; exhaustively for 8-bit, sampled for the rest).
-- `Int::neg(mode)`: includes the `MIN` edge case.
+- `Int::neg(mode) -> Result<Int, ArithError>`: includes the `MIN` edge case. Define it as `0 - x` in the same width and sign, so `Checked` reports `Overflow { op: Op::Sub, lhs: 0, rhs: x }` (there is no `Op::Neg`). For unsigned `Int`s only `0` negates without overflow; `Wrapping` gives `2^width - x` and `Saturating` gives `0`.
+- `Int` must implement `Debug` (derive it or write it by hand), because `ArithError` carries `Int`s and tests use `assert_eq!` on `Result`s.
 
 **R3 — parse and format (`parse.rs`, `fmt.rs`).**
-- `parse_int(&str) -> Result<i128, ParseError>` accepts optional `-`, then decimal, `0x`, `0b`, or `0o` digits with `_` separators allowed *between* digits (not leading, trailing, or doubled). Errors carry the byte offset of the offending character.
+- `parse_int(&str) -> Result<i128, ParseError>` accepts optional `-`, then decimal, `0x`, `0b`, or `0o` digits with `_` separators allowed *between* digits (not leading, trailing, or doubled). Errors carry a byte offset measured from the start of the whole input (including any `-` and prefix): the offset of the first offending character (a bad digit, a leading, doubled or trailing `_`), or, when there are no digits at all, the offset one past the end of what was consumed. So `0x` -> 2, `-` -> 1, `1__0` -> 2 (second `_`), `_1` -> 0, `1_` -> 1, `0b102` -> 4, and the empty string -> 0. A value outside `i128` is a separate overflow error without an offset.
 - `Int` implements `Display` (signed or unsigned interpretation), `Binary`, `Octal`, `LowerHex`, `UpperHex`. The radix formats print the **bit pattern of the declared width** (so `-1i8` as `Int` prints `11111111`), honour `#`, `0`, and width exactly as std does for the primitive of the same type, and never print more digits than needed unless padded.
-- `Int::grouped_binary(&self) -> String` prints nibble groups separated by `_` (`1101_1110`) at the full declared width.
+- `Int::grouped_binary(&self) -> String` prints nibble groups separated by `_` (`1101_1110`) at the full declared width (no leading `_`).
 
 **R4 — endianness (`endian.rs`).**
-- `swap_bytes_in_place(&mut [u8])`, `read_uint(&[u8], Endian) -> Result<u64, EndianError>` for lengths 1..=8, `write_uint(value, Endian, &mut [u8]) -> Result<(), EndianError>` which errors if the value does not fit the buffer.
+- `swap_bytes_in_place(&mut [u8])`, `read_uint(&[u8], Endian) -> Result<u64, EndianError>` for lengths 1..=8, `write_uint(value, Endian, &mut [u8]) -> Result<(), EndianError>` which errors if the value does not fit the buffer. Both functions return a length error for buffers of length 0 or greater than 8 (so `write_uint(0, _, &mut [0; 9])` is an `Err`, even though 0 would fit). `swap_bytes_in_place` reverses the whole slice and cannot fail.
 - Round-trip property tests on a hand-written PRNG (xorshift64*, 6 lines).
 
 **R5 — `BitSet` (`bitset.rs`).** Fixed capacity in bits, stored in `Vec<u64>`.
 - `insert`, `remove`, `toggle`, `contains`, `count`, `clear`; out-of-range indices return `Err(BitError::OutOfRange { index, capacity })` (except `contains`, which returns `false`).
 - **Invariant:** all storage bits at positions `>= capacity` are always zero (state it in a doc comment; check it in a `debug_assert!` helper called from tests after every operation).
-- `iter()` yields set indices in ascending order using the trailing-zeros-and-clear trick, one word at a time, borrowing the set.
-- `&a | &b`, `&a & &b`, `&a ^ &b`, `!&a`, and `a.difference(&b)`; operands must have equal capacity or the method returns an error (the operator forms may panic with a documented message; justify that in `DESIGN.md`).
+- `iter()` yields set indices in ascending order using the trailing-zeros-and-clear trick (with **your** `prim::trailing_zeros`, not the std method, which the grep forbids), one word at a time, borrowing the set.
+- `&a | &b`, `&a & &b`, `&a ^ &b`, `!&a`, and `a.difference(&b)` (also provide named `union`, `intersection`, `symmetric_difference` methods that return `Result`, which the CLI uses); operands must have equal capacity or the method returns an error (the operator forms may panic with a documented message; justify that in `DESIGN.md`. Use an explicit `panic!` with a message, since ground rule 1 and the `grep` in the acceptance criteria forbid `unwrap`/`expect` in `src/`).
 - `Display` as `{1, 5, 64}`; `FromIterator<usize>` is a stretch.
 
-**R6 — CLI (`main.rs`).** Exit code 0 on success, 2 on usage error, 1 on arithmetic or parse error. Errors go to stderr, results to stdout.
+**R6 — CLI (`main.rs`).** Exit code 0 on success, 2 on usage error, 1 on arithmetic, parse, or range error. Errors go to stderr as `error: <message>`, results to stdout.
+- Subcommands: `show <int> [--width 8|16|32|64]`, `op <int> add|sub|mul <int> [--width N] [--signed] [--mode wrap|sat|check]`, `swap <int> [--width N]`, `set <list> <list> --capacity N --op union|intersect|xor|diff`. The default width is 64; `op` is unsigned unless `--signed`; a missing or unknown `--mode`, `--op`, or width is a usage error (2).
+- Operands starting with `-` (such as `-128`) are values, not flags; only `--`-prefixed words are options.
+- `show` parses the value as unsigned of the given width, falling back to signed if it only fits that way, then prints both interpretations of the same bit pattern. `bin` uses `grouped_binary`. A value that fits neither is a range error (1).
+- `op` prints `[checked]` after a successful `--mode check`. The `(0x..)` part is the bit pattern of the result (so `-1` in 8 bits prints `0xff`). The overflow message names `u`/`i` plus the width and the range of that type.
+- `swap` zero-pads the output to `width / 4` hex digits (`swap 0x1 --width 32` prints `0x01000000`).
 
 ```text
 $ bitforge show 0xDEADBEEF --width 32
@@ -292,8 +298,8 @@ impl BitOr<&BitSet> for &BitSet { type Output = BitSet; /* ... */ }
 
 | Error | Why the compiler is right | Shape of the fix |
 |---|---|---|
-| `E0308` mismatched types, on `x << n` / `a + b` with different widths | Operators are per-type trait impls; no implicit widening exists | Choose `u64::from` (lossless) or `try_from` (fallible) at one boundary, and keep the rest of the function in one type |
-| `E0369` binary operation `&` cannot be applied to type `Int` | A newtype inherits *nothing* from its field | Implement the operator trait, or expose a method; decide which reads better |
+| `E0308` mismatched types (plus `E0277` cannot add `u8` to `u64`), on `a + b` with different widths | Arithmetic operators are per-type trait impls; no implicit widening exists. (Shifts are the exception: `u64 << u32` compiles, because `Shl` is implemented for every integer right-hand type.) | Choose `u64::from` (lossless) or `try_from` (fallible) at one boundary, and keep the rest of the function in one type |
+| `E0369` no implementation for `Int & Int` (older compilers: binary operation `&` cannot be applied to type `Int`) | A newtype inherits *nothing* from its field | Implement the operator trait, or expose a method; decide which reads better |
 | `E0277` `Int` doesn't implement `std::fmt::Display` | `{}` requires the trait; there is no default | Implement it; check whether you also want `Debug` derived |
 | `E0599` no method named `count_ones` found for struct `Int` | Methods of the field are not methods of the wrapper | You are not allowed to call it in lib code anyway; in tests call it on the primitive |
 | `E0384` cannot assign twice to immutable variable | Bindings are immutable by default | Make it `let mut` only where the loop truly mutates it |
@@ -310,7 +316,7 @@ Rotating left by `n` within `width` bits keeps the bits that fall off the top an
 
 <details><summary>Hint 2: M2 overflow detection (concept pointer)</summary>
 
-Wrapping is "keep the low `width` bits", which is a mask. Checked is "is the exact mathematical result inside `[min, max]` for this width and sign?". Saturating is "clamp to `[min, max]`". All three share one subroutine: the exact result. Write `range(width, sign) -> (i128, i128)` first and everything else becomes short. Then ask what the exact result of `u64::MAX * u64::MAX` is and whether your wide type can hold it; if not, choose how to detect that case *before* multiplying (for example by comparing against `max / b`).
+Wrapping is "keep the low `width` bits", which is a mask. Checked is "is the exact mathematical result inside `[min, max]` for this width and sign?". Saturating is "clamp to `[min, max]`". All three share one subroutine: the exact result. Write `range(width, sign) -> (i128, i128)` first and everything else becomes short. Then ask what the exact result of `u64::MAX * u64::MAX` is (about 3.4e38) and whether your wide type can hold it (`i128::MAX` is about 1.7e38; what about `u128`, and what do you do about signs then?); if not, choose how to detect that case *before* multiplying (for example by comparing against `max / b`).
 </details>
 
 <details><summary>Hint 3: M3 `Binary` for a type with flags (concept pointer)</summary>

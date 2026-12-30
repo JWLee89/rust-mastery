@@ -116,7 +116,7 @@ fn is_send<T: Send>() {}
 fn main() { is_send::<B<Rc<i32>>>(); is_send::<A<Rc<i32>>>(); }
 ```
 
-**Predict:** which of the two calls fails? What is `size_of::<A<Rc<i32>>>()`? **Run it** (expect `E0277` on the `A` call; both sizes are 4). **Explain:** `PhantomData<E>` makes the compiler pretend the struct *owns* an `E` (drop-check, auto traits, variance all follow). `PhantomData<fn(&E)>` records "this type is *used with* `E`" but is `Send + Sync` regardless of `E` and contravariant in `E`. Which one do you want for `Subscription<E>`, an id that merely *labels* a handler for `E`?
+**Predict:** which of the two calls fails? What is `size_of::<A<Rc<i32>>>()`? **Run it** (expect `E0277` on the `A` call, and only that one; because the crate then fails to compile, print the two `size_of` values from a second program that omits the `is_send` calls: both sizes are 4). **Explain:** `PhantomData<E>` makes the compiler pretend the struct *owns* an `E` (drop-check, auto traits, variance all follow). `PhantomData<fn(&E)>` records "this type is *used with* `E`" but is `Send + Sync` regardless of `E` and contravariant in `E`. Which one do you want for `Subscription<E>`, an id that merely *labels* a handler for `E`?
 
 ## Requirements
 
@@ -136,7 +136,7 @@ impl EventBus {
 
 Handlers run in **descending priority**, ties broken by subscription order (stable). A handler for `E` is invoked only for events of exactly type `E` (no subtyping, no inheritance).
 
-**R2. Follow-up events via an outbox.** Handlers receive `&mut Outbox`; `outbox.send(ev)` queues `Box<dyn Event>`. After the current event's handlers finish, queued events are dispatched FIFO. A cascade limit (default 1000 events per `publish`) stops infinite loops and is reported in the `DispatchReport` (field names yours).
+**R2. Follow-up events via an outbox.** Handlers receive `&mut Outbox`; `outbox.send(ev)` queues `Box<dyn Event>`. Pitfall: `Box<dyn Event>` itself satisfies a blanket `Event` impl, so a generic `send<E: Event>` handed an already-boxed event wraps it in a second box and routes by the type id of `Box<dyn Event>`; decide how you avoid that. After the current event's handlers finish, queued events are dispatched FIFO. A cascade limit (default 1000 events per `publish`, counting the original event, so a self-re-sending handler dispatches exactly 1000 events) stops infinite loops and is reported in the `DispatchReport` (field names yours).
 
 **R3. Middleware.** `pub trait Middleware: Send { fn name(&self) -> &str; fn handle(&mut self, ev: &dyn Event, next: &mut Next<'_>) -> Flow; }` (adjust the signature if you find a better one; defend it). A middleware may (a) call `next.run(ev)` to continue, (b) not call it (drop the event), (c) do work after `next.run` returns. Order: registration order, outermost first. Provide three built-ins: `Logger` (records `name` of each event and "after" marker into a shared log), `Filter` (drops events whose `TypeId` is on a deny-list), and `RateLimit { max: usize }` (lets through the first `max` events then drops).
 
@@ -164,7 +164,7 @@ impl Host {
 
 **R6. Benchmark binary.** `src/bin/dispatch_bench.rs` compares per-event cost of: (a) your bus with 1, 4, 16 handlers; (b) a hand-written generic path `fn dispatch<H: FnMut(&Ping)>(h: &mut H, n)`; (c) `&mut dyn FnMut(&Ping)`; (d) an `enum Handler { A(..), B(..) }` match. Use `std::hint::black_box` on inputs and outputs, `Instant`, at least 10M iterations, and print ns/event.
 
-**Example (integration test):**
+**Example (integration test).** `Counter` and `Audit` push only `"counter:ping"`/`"audit:ping"` on a `Ping` and `"counter:unload"`/`"audit:unload"` from `on_unload`; they log nothing in `on_load`, otherwise the first assertion's exact contents differ. The `?` needs a test returning `Result<(), PluginError>`, so give `PluginError` at least `Debug`.
 
 ```text
 let mut host = Host::new();
@@ -251,7 +251,7 @@ You need *one* type to store, but the user's closure has a different type for ev
 
 <details><summary>Hint 3: concept pointer — recursion over a slice</summary>
 
-`let Some((first, rest)) = self.rest.split_first_mut() else { /* end of chain: call the sink */ };` gives you a `&mut Box<dyn Middleware>` and a `&mut [..]` that do not overlap. Build a new `Next` from `rest` and call `first.handle(ev, &mut next)`. The borrow checker accepts this because the two halves are disjoint *by construction*.
+`let Some((first, rest)) = self.rest.split_first_mut() else { /* end of chain: call the sink, then return (a let-else block must diverge) */ };` gives you a `&mut Box<dyn Middleware>` and a `&mut [..]` that do not overlap. Build a new `Next` from `rest` and call `first.handle(ev, &mut next)`. The borrow checker accepts this because the two halves are disjoint *by construction*.
 </details>
 
 <details><summary>Hint 4: concept pointer — rollback on failed load</summary>

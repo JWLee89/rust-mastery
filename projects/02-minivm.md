@@ -18,7 +18,7 @@ question "who owns the program and who owns the machine state?".
 | Rust concept | Where it bites in this project | The question you must be able to answer afterward |
 |---|---|---|
 | Enums with data | `Instr::Push(i32)`, `Jmp(u16)`, `Add` share one type but different sizes | How big is `Instr`, who decides, and what is a "niche"? |
-| Exhaustive `match` | encode, decode, execute, disassemble all `match` on `Instr` | What did the compiler force you to do when you added an opcode, and why is `_ =>` the enemy here? |
+| Exhaustive `match` | encode, `encoded_len`, execute, and the disassembly formatter all `match` on `Instr` (`decode` matches on a *byte*, so the compiler will not flag it) | What did the compiler force you to do when you added an opcode, and why is `_ =>` the enemy here? |
 | `Result` and `?` | Decoding can fail at every byte; the VM can fail at every step | Where does `?` return, and which conversion runs when error types differ? |
 | Slices and bounds | Reading a 4-byte operand from `&[u8]` at an offset | Why is `slice.get(a..b)` safe where `slice[a..b]` panics, and what does `Option` push you to handle? |
 | Byte-level conversions | `i32 <-> [u8; 4]`, `u16 <-> [u8; 2]`, little endian | Why is `&[u8]` to `[u8; 4]` a `TryFrom`, not an `as`? |
@@ -161,13 +161,13 @@ program can contain an address near `usize::MAX`. Decide, for every offset compu
 | `0x43` `0x44` | `call` `ret` | `u16` / none | `call` pushes the address after the instruction on the call stack; `ret` pops it |
 | `0x50` | `print` | | pop and append to the output buffer |
 
-**R2 — binary image.** `"MVM1"` (4 bytes), code length as `u32` little endian, then the code. Loading must reject: wrong magic, truncated header, declared length not equal to the bytes that follow, and length over 65 535.
+**R2 — binary image.** `"MVM1"` (4 bytes), code length as `u32` little endian, then the code. Loading must reject: wrong magic, truncated header, declared length not equal to the bytes that follow, and length over 65 535. `Program::to_image` is infallible, so the 65 535 limit must be an invariant of `Program` (only `assemble` and `from_image` construct one); decide how you convert `len()` to `u32` without `unwrap` and justify it per ground rule 2. `decode` does **not** validate operand ranges (a `load 16` byte pair decodes fine); `BadSlot` is raised by the VM at run time. `decode` with `at` past the end of the code must also return an `Err` (give `DecodeError` a variant for it); `TruncatedOperand`/`BadOpcode` report the `pc` of the opcode byte.
 
-**R3 — execution semantics and errors.** `VmError` (an enum, implements `Display` and `std::error::Error`) has at least: `StackUnderflow { pc, needed, had }`, `DivideByZero { pc }`, `DivideOverflow { pc }`, `BadOpcode { pc, byte }`, `TruncatedOperand { pc }`, `JumpOutOfRange { pc, target }`, `BadSlot { pc, slot }`, `CallStackOverflow { pc }`, `EmptyCallStack { pc }`, `OutOfFuel { steps }`, `StackOverflow { pc }` (operand stack limit: pick one, e.g. 1024, document it), and `PcOutOfRange { pc }` (running off the end of the code without `halt`). `BadOpcode` and `TruncatedOperand` may be produced by a `DecodeError` that you convert with `From`. After any error the VM refuses to run further (`step` returns the same error again or a dedicated `AlreadyFaulted`; pick one and document why).
+**R3 — execution semantics and errors.** `VmError` (an enum, implements `Display` and `std::error::Error`) has at least: `StackUnderflow { pc, needed, had }`, `DivideByZero { pc }`, `DivideOverflow { pc }`, `BadOpcode { pc, byte }`, `TruncatedOperand { pc }`, `JumpOutOfRange { pc, target }`, `BadSlot { pc, slot }`, `CallStackOverflow { pc }`, `EmptyCallStack { pc }`, `OutOfFuel { steps }`, `StackOverflow { pc }` (operand stack limit: pick one, e.g. 1024, document it), and `PcOutOfRange { pc }` (running off the end of the code without `halt`). `BadOpcode` and `TruncatedOperand` may be produced by a `DecodeError` that you convert with `From`. Jump targets (`jmp`/`jz`/`jnz`/`call`) are checked when the jump is *taken*: a target greater than the code length is `JumpOutOfRange`; a target equal to the code length is legal (a label after the last instruction assembles to exactly that address) and the following `step` reports `PcOutOfRange`. `run(fuel)` counts every executed step including `halt`: it returns `Ok(steps)` if `halt` is reached within `fuel` steps and `OutOfFuel { steps: fuel }` otherwise (so `l: jmp l` with fuel 7 gives `steps: 7`, and a two-instruction program ending in `halt` needs fuel 2). After any error the VM refuses to run further (`step` returns the same error again or a dedicated `AlreadyFaulted`; pick one and document why).
 
-**R4 — assembler.** Line-oriented text; `;` starts a comment; an optional `label:` precedes an instruction or stands alone; mnemonics are case-insensitive; operands are decimal, `0x` hex, or negative decimal for `push`; jump/call operands are label names. Two passes: pass 1 records label addresses (needs instruction sizes, not bytes); pass 2 emits bytes and resolves labels, so forward references work. Errors carry the 1-based line number: `UnknownMnemonic`, `MissingOperand`, `UnexpectedOperand`, `BadNumber`, `DuplicateLabel`, `UndefinedLabel`, `OperandOutOfRange`, `ProgramTooLarge`.
+**R4 — assembler.** Line-oriented text; `;` starts a comment; an optional `label:` precedes an instruction or stands alone; mnemonics are case-insensitive; operands are decimal, `0x` hex, or negative decimal for `push`; jump/call operands are label names. Two passes: pass 1 records label addresses (needs instruction sizes, not bytes); pass 2 emits bytes and resolves labels, so forward references work. Labels are case-sensitive; a label name is any non-empty run of characters other than whitespace, `:` and `;`. `BadNumber` means the text is not an integer at all (including one too large for any machine integer); `OperandOutOfRange` means it parses but does not fit (`push 0x80000000`, `load 16`, `load 300`, `load -1`). Errors carry the 1-based line number (`ProgramTooLarge` carries the line of the instruction that crosses 65 535 bytes): `UnknownMnemonic`, `MissingOperand`, `UnexpectedOperand`, `BadNumber`, `DuplicateLabel`, `UndefinedLabel`, `OperandOutOfRange`, `ProgramTooLarge`.
 
-**R5 — disassembler.** `disassemble(&[u8])` returns a listing with hex addresses. `--asm` mode emits **reassemblable** source with synthesized labels (`L0014:`) at jump targets. Property: for every program `p` that assembles, `assemble(disassemble_asm(assemble(p))) == assemble(p)`.
+**R5 — disassembler.** `disassemble(&[u8])` returns a listing with hex addresses. `--asm` mode emits **reassemblable** source with synthesized labels (`L0014:`, four lowercase hex digits) at jump targets, including a target equal to the code length (a label after the last instruction must be emitted on its own line at the end, or the property fails for programs such as `jmp end` / `end:`). Property: for every program `p` that assembles, `assemble(disassemble_asm(assemble(p))) == assemble(p)`.
 
 **R6 — CLI.**
 
@@ -216,7 +216,9 @@ $ minivm exec countdown.asm --trace | head -3
 0006 jz 0x0014       [3, 3]
 ```
 
-A second reference program (`fact.asm`, prints `120`) uses memory slots: `push 5 / store 0 / push 1 / store 1 / again: load 0 / jz end / load 1 / load 0 / mul / store 1 / load 0 / push 1 / sub / store 0 / jmp again / end: load 1 / print / halt` (assembles to 43 bytes).
+`--trace` prints to **stdout** (the example pipes it) one line per step *before* executing it: the address as 4 hex digits, a space, the instruction padded to 15 columns plus a space, then the stack bottom-to-top as `{:?}` of the `Vec`. Piping into `head` closes the pipe early; `println!` panics on a broken pipe, so in `main` use `writeln!` and stop quietly on `Err` instead.
+
+A second reference program (`fact.asm`, prints `120`) uses memory slots: `push 5 / store 0 / push 1 / store 1 / again: load 0 / jz end / load 1 / load 0 / mul / store 1 / load 0 / push 1 / sub / store 0 / jmp again / end: load 1 / print / halt` (assembles to 43 bytes of code, so a 51-byte image).
 
 ## Milestones
 
@@ -231,7 +233,7 @@ A second reference program (`fact.asm`, prints `120`) uses memory slots: `push 5
 
 **Think first / Checkpoint, per milestone.**
 
-- **M1.** *Think first:* `Instr` carries data, `Opcode` does not. Should both exist? What is the type of "the byte that identifies the instruction" and which direction of conversion can fail? *Checkpoint:* what does the compiler tell you when you add `Instr::Nop` and why does it tell you in four places?
+- **M1.** *Think first:* `Instr` carries data, `Opcode` does not. Should both exist? What is the type of "the byte that identifies the instruction" and which direction of conversion can fail? *Checkpoint:* what does the compiler tell you when you add `Instr::Nop`, and why does it tell you in exactly the places that `match` on `Instr` (encode, `encoded_len`, execute, formatting) but not in `decode`, which matches on a `u8`? Which test catches a forgotten `decode` arm?
 - **M2.** *Think first:* what is the type of a function that reads an `i32` at an offset and also tells the caller where the next instruction begins? Which errors can it produce? *Checkpoint:* explain why `decode` returns `(Instr, usize)` and not just `Instr`.
 - **M3.** *Think first:* the VM struct: which fields, which lifetimes, which are `Copy`? Who owns the output buffer? What is the type of `step` and what does each result mean? *Checkpoint:* show the line where you first hit E0502 (or explain how you avoided it) and say what the borrow checker was protecting.
 - **M4.** *Think first:* what does pass 1 return, and what does it borrow from? Draw the lifetimes: `source: &'s str` flows into which values? Could pass 1 avoid computing byte sizes by assembling twice? *Checkpoint:* why would returning the label table from a function that built `source` locally fail (E0515), and what are the two ways out?
@@ -290,7 +292,7 @@ fn first_pass<'s>(source: &'s str) -> Result<(Vec<Line<'s>>, HashMap<&'s str, u1
 | `E0004` non-exhaustive patterns | A new variant exists; some `match` does not know | Add the arm with real behaviour. Do not add `_`. |
 | `E0106` missing lifetime specifier on `struct Vm { code: &[u8] }` | A struct holding a reference must say how long the referent lives | `struct Vm<'p>` and `&'p [u8]`; `impl<'p> Vm<'p>` |
 | `E0502` cannot borrow `*self` as mutable because it is also borrowed as immutable | `let top = self.stack.last()` borrows a field through `&self.stack`, then `self.push(..)` needs all of `*self` mutably while `top` is still used | Copy the `i32` out before calling (`let top = *...`), or restructure so the helper takes `&mut Vec<i32>` rather than `&mut self` |
-| `E0308` expected `[u8; 4]`, found `&[u8]` | Array length is in the type | `TryFrom`/`first_chunk` and handle the `None`/`Err` |
+| `E0308` expected `[u8; 4]`, found `[u8]` (or `&[u8]` if you drop the index) | Array length is in the type | `TryFrom`/`first_chunk` and handle the `None`/`Err` |
 | `E0277` `?` couldn't convert the error to `VmError` | `?` calls `From::from`; no `impl From<DecodeError> for VmError` exists | Write the `impl From`, or `map_err` at that one call |
 | `E0382` use of moved value (iterating `Vec<Line>` twice) | `for l in lines` consumes the vector | Iterate `&lines` in pass 2 |
 | `E0515` cannot return value referencing local variable | Label table borrows from a `String` created in the function | Take `&'s str` as a parameter instead of reading the file inside |
@@ -323,10 +325,10 @@ Pass 1: for each `(index, text)` of `source.lines().enumerate()`, strip the comm
 - Unit tests: encode/decode for every instruction including `push i32::MIN` and `push -1`; every `VmError` variant triggered; `div` by zero and `i32::MIN / -1`; call depth 257; `jz` taken and not taken; wrapping `add` at `i32::MAX`; `load 16` rejected at assemble time **and** at run time (hostile binary).
 - Assembler tests: forward label, backward label, label on its own line, two labels at one address, duplicate label, undefined label, `push 0x80000000` (out of range for `i32`; decide and document whether `0xFFFFFFFF` means `-1`), program of exactly 65 535 bytes passes, 65 536 fails.
 - Round-trip: `decode_all(encode_all(v)) == v` for generated instruction lists (hand-written PRNG).
-- No-panic test: 10 000 random byte strings of random length run through `Program::from_image` + `Vm::run` with small fuel produce `Ok` or `Err`, never a panic.
+- No-panic test: 10 000 random byte strings of random length run through `Program::from_image` + `Vm::run` with small fuel produce `Ok` or `Err`, never a panic. Random bytes almost never start with `MVM1`, so also run random *code* bytes through a correctly built header (and `Vm::new` directly), or the VM is barely exercised.
 - `grep -nE "unwrap\(|expect\(|_ =>" src/` outside tests/main finds nothing relevant to `Instr` matches.
 - Infinite loop `l: jmp l` stops with `OutOfFuel { steps: N }` for the fuel you pass.
-- Stack depth is bounded (decide the limit, document it, test `push`-in-a-loop hits `StackOverflow` before memory exhaustion).
+- Stack depth is bounded (decide the limit, document it, test `push`-in-a-loop hits `StackOverflow` before memory exhaustion; give `run` enough fuel to reach your limit).
 
 ## Reflection (write in DESIGN.md)
 

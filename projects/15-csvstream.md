@@ -144,13 +144,13 @@ fn main() {
 
 ## Requirements
 
-**R1. Dialect.** `Dialect { delimiter: u8 (ASCII, default b','), quote: u8 (default b'"'), strict: bool, skip_blank_lines: bool }`. `Reader::new(input: R)` and `Reader::with_dialect(input, d)` for `R: BufRead`. Reject non-ASCII delimiter/quote at construction with an error (why must they be ASCII for your byte scanning? see "UTF-8 and byte scanning").
+**R1. Dialect.** `Dialect { delimiter: u8 (ASCII, default b','), quote: u8 (default b'"'), strict: bool, skip_blank_lines: bool }`. `Reader::new(input: R) -> Reader<R>` (default dialect, cannot fail) and `Reader::with_dialect(input, d) -> Result<Reader<R>, CsvError>` for `R: BufRead`. `with_dialect` rejects, with an error (e.g. `ErrorKind::BadDialect`, line 0), a non-ASCII delimiter or quote, a delimiter equal to the quote, and either being `\n` or `\r` (why must they be ASCII for your byte scanning? see "UTF-8 and byte scanning").
 
 **R2. RFC 4180 parsing.**
 * Records end at `\n` or `\r\n` outside quotes; a final record may lack a terminator.
 * A field is *quoted* iff its first byte is the quote. A quoted field may contain delimiters, `\r`, `\n`, and doubled quotes `""` meaning one `"`.
 * After the closing quote the next byte must be the delimiter or the record end; otherwise `CsvError { kind: TextAfterQuote }`. In `strict` mode a quote inside an unquoted field is `QuoteInUnquoted`; in lenient mode it is literal text.
-* A quote that never closes before EOF is `UnterminatedQuote`, reported with the line number where the field *started*.
+* A quote that never closes before EOF is `UnterminatedQuote`, reported with the physical line number where the unterminated field *started* (a record can span several lines, so in `"a\nb","c\nd` that is line 2, not the record's first line; track a per-field start line). `TextAfterQuote` and `QuoteInUnquoted` report the physical line on which the offending byte sits.
 * Empty input yields no records. A blank line yields no record if `skip_blank_lines`, else one record with a single empty field.
 * Invalid UTF-8 is `CsvError { kind: InvalidUtf8 }` with the physical line number (decide how you detect it when `read_line` already fails with `InvalidData`).
 
@@ -159,14 +159,16 @@ fn main() {
 ```rust
 impl<R: BufRead> Reader<R> {
     pub fn next_record(&mut self) -> Result<Option<Record<'_>>, CsvError>;
-    pub fn line(&self) -> u64;               // 1-based physical line of the start of the last record
-    pub fn for_each_record<E>(&mut self, f: impl FnMut(Record<'_>) -> Result<(), E>) -> Result<(), ForEachError<E>>;
+    pub fn line(&self) -> u64;               // 1-based physical line of the start of the last record; NOT callable while a Record is alive (E0502), so use Record::line below inside loops
+    pub fn for_each_record<E>(&mut self, f: impl FnMut(Record<'_>) -> Result<(), E>) -> Result<(), ForEachError<E>>;   // enum ForEachError<E> { Csv(CsvError), Callback(E) }
 }
 impl<'a> Record<'a> {
     pub fn len(&self) -> usize;
+    pub fn is_empty(&self) -> bool;             // required by clippy::len_without_is_empty under -D warnings
+    pub fn line(&self) -> u64;                  // physical start line of this record
     pub fn get(&self, i: usize) -> Option<Field<'a>>;
     pub fn iter(&self) -> impl Iterator<Item = Field<'a>> + '_;
-    pub fn get_as<T: FromField<'a>>(&self, i: usize) -> Result<T, FieldError<'a>>;
+    pub fn get_as<T: FromField<'a>>(&self, i: usize) -> Result<T, FieldError<'a>>;   // i >= len(): Err with an empty `field` and expected = "column" (decide and document)
 }
 impl<'a> Field<'a> {
     pub fn raw(&self) -> &'a str;               // exactly as in the file, quotes included
@@ -182,9 +184,9 @@ impl<'a> Field<'a> {
 ```rust
 pub trait FromField<'a>: Sized { fn from_field(f: Field<'a>) -> Result<Self, FieldError<'a>>; }
 ```
-Implement for `&'a str` (only if the field is unquoted-without-escapes: otherwise `Err`; why?), `Cow<'a, str>`, `String`, `bool` (`true/false/1/0/yes/no` case-insensitively), `i32`, `i64`, `u64`, `f64`, and `Option<T: FromField<'a>>` (empty field => `None`). Add `pub fn collect_column<R: BufRead, T: for<'a> FromField<'a>>(r: &mut Reader<R>, col: usize, skip_header: bool) -> Result<Vec<T>, CsvError>`; a `Vec<&str>` result must be a *compile error*, and you must be able to explain the message.
+Implement for `&'a str` (only if the field is unquoted-without-escapes: otherwise `Err`; why?), `Cow<'a, str>`, `String`, `bool` (`true/false/1/0/yes/no` case-insensitively), `i32`, `i64`, `u64`, `f64`, and `Option<T: FromField<'a>>` (empty field => `None`). Add `pub fn collect_column<R: BufRead, T: for<'a> FromField<'a>>(r: &mut Reader<R>, col: usize, skip_header: bool) -> Result<Vec<T>, CsvError>`; a `Vec<&str>` result must be a *compile error*, and you must be able to explain the message. A `FieldError<'a>` cannot escape this function (it borrows the record), so convert it into an owned `CsvError` (add an `ErrorKind` variant such as `Field { expected: &'static str, text: String }`, owning a copy of the offending text) carrying the record's line number (use `Record::line`, since `Reader::line` is unavailable while the record is alive).
 
-**R5. `Table` summarizer.** `summarize<R: BufRead>(r: &mut Reader<R>, header: bool) -> Result<Table, CsvError>` produces a `Table { columns: Vec<ColumnSummary> }`, where `ColumnSummary { name: String, kind: Kind (Int | Float | Bool | Text | Empty), rows: u64, empty: u64, min/max (numeric), mean (numeric), shortest/longest (Text), distinct: Option<usize> (capped at 1000, then `None`) }`. Type inference: a column is `Int` if every non-empty field parses as `i64`, else `Float` if all parse as `f64`, else `Bool`, else `Text`. This must stream: memory O(columns + distinct cap). Ragged rows (record length != header length) are counted in `Table::ragged_rows` and processed as far as they go.
+**R5. `Table` summarizer.** `summarize<R: BufRead>(r: &mut Reader<R>, header: bool) -> Result<Table, CsvError>` produces a `Table { columns: Vec<ColumnSummary> }`, where `ColumnSummary { name: String, kind: Kind (Int | Float | Bool | Text | Empty), rows: u64, empty: u64, min/max (numeric), mean (numeric), shortest/longest (Text), distinct: Option<usize> (capped at 1000, then `None`) }`. Type inference: a column is `Int` if every non-empty field parses as `i64`, else `Float` if all parse as `f64`, else `Bool`, else `Text`. This must stream: memory O(columns + distinct cap). With `header == false` name columns `col0`, `col1`, ... Note that `"nan"`, `"inf"` and `"infinity"` parse as `f64`, so decide (and document) whether a text column containing them becomes `Float`. Ragged rows (record length != header length) are counted in `Table::ragged_rows` and processed as far as they go.
 
 **R6. CLI `csvstream`.**
 
@@ -230,14 +232,14 @@ impl<R: std::io::BufRead> Reader<R> {
 
 // errors
 #[derive(Debug)] pub struct CsvError { pub line: u64, pub kind: ErrorKind }
-#[derive(Debug)] pub enum ErrorKind { Io(std::io::Error), InvalidUtf8, UnterminatedQuote, TextAfterQuote, QuoteInUnquoted, /* ... */ }
+#[derive(Debug)] pub enum ErrorKind { Io(std::io::Error), InvalidUtf8, UnterminatedQuote, TextAfterQuote, QuoteInUnquoted, BadDialect, /* Field {..} */ }
 #[derive(Debug)] pub struct FieldError<'a> { pub field: &'a str, pub expected: &'static str }
 ```
 
 ### Key design decisions (choose and justify)
 
 1. **`Result<Option<Record>>` or `Option<Result<Record>>`?** The first works with `while let Some(rec) = reader.next_record()?`, the second matches `Iterator`'s shape. Write the call-site for each and compare. Which composes with `?`?
-2. **Two fields in `Record`, or one packed field?** If `Record` holds `&'a str` and `&'a [Span]`, it has two borrows of `self`'s fields from *one* `&'a mut self` method. Why is that allowed here? (Disjoint field borrows through a reborrow in a single function body.) What would you do if `next_record` were implemented as `self.fill(); self.scan(); self.make_record()` (three method calls)? Try; read the error.
+2. **Two fields in `Record`, or one packed field?** If `Record` holds `&'a str` and `&'a [Span]`, it has two borrows of `self`'s fields from *one* `&'a mut self` method. Why is that allowed here? (Disjoint field borrows through a reborrow in a single function body.) Does `next_record` implemented as `self.fill(); self.scan(); self.make_record()` (three method calls, `make_record(&self) -> Record<'_>` last) compile? Try it, then reorder so the record is created *before* a `&mut self` helper call and read the error (`E0502` when the record came from a `&self` method, `E0499` if from `&mut self`). The rule: a conflict arises only if a record is alive across a later `&mut self` call.
 3. **Where does the scan happen?** Eagerly in `next_record` (cost on every record, simple `Record`) or lazily in `Field` access (no cost for skipped columns, but `Record` needs scanning state and `get(i)` becomes O(i) or must memoize). Which one makes `cut -f 3` fast on wide files?
 4. **Error ownership.** `CsvError` is owned and `'static` (line + kind), so it can cross `?` boundaries and thread boundaries. `FieldError<'a>` borrows the field text for good error messages without copying. State where each is used and why you did not make `FieldError` own a `String`. What does `Box<dyn Error>` require of `FieldError<'a>` (hint: `'static` is the default object bound, so a borrowing error cannot be boxed this way)?
 5. **`&'a str` as a `FromField` target.** Allowed only for fields that need no unescaping. Alternatively `Cow<'a, str>` is always allowed. Decide whether `&str` should exist at all in the trait's impl list, and document the failure mode for users.
@@ -250,7 +252,7 @@ impl<R: std::io::BufRead> Reader<R> {
 * **"lifetime may not live long enough" (no code)** returning `Field<'a>` from a method with `&self` where `Record<'a>` stores `&'a str`. If you write `fn get(&self, i: usize) -> Field<'_>`, the field is tied to the short borrow of the *record*, not the buffer. Compare with Project 13 Lab 4: the same one-token fix.
 * **`E0106` missing lifetime specifier** when a struct `Record { text: &str }` lacks its parameter. See Project 13.
 * **"implementation of `FromField` is not general enough" (no code)** at `collect_column::<&str>` call sites. Do *not* try to fix it: it is the compiler telling you the API is safe. Read it, write what it means in DESIGN.md, and make your docs mention it.
-* **"lifetime may not live long enough" (no code) on `?`** when a function returning `Result<_, Box<dyn Error>>` propagates a `FieldError<'a>`. The message says the argument's lifetime "must outlive `'static`": `Box<dyn Error>` means `Box<dyn Error + 'static>`, and a borrowing error is not `'static`. (First make sure `FieldError` implements `Debug + Display + Error`, or you get a plain `E0277`.) Fix shape: convert to an owned error at the boundary (`map_err(|e| e.into_owned())`), or return `Box<dyn Error + 'a>`, and say which you prefer.
+* **"lifetime may not live long enough" (no code) on `?`** when a function returning `Result<_, Box<dyn Error>>` propagates a `FieldError<'a>`. The message says the argument's lifetime "must outlive `'static`": `Box<dyn Error>` means `Box<dyn Error + 'static>`, and a borrowing error is not `'static`. (First make sure `FieldError` and `CsvError` implement `Debug + Display + Error`, or you get a plain `E0277`. The message above appears when the `Reader` is borrowed from a parameter; if the reader is a local of the same function you get `E0515` "cannot return value referencing local variable" instead.) Fix shape: convert to an owned error at the boundary (`map_err(|e| e.into_owned())`), or return `Box<dyn Error + 'a>`, and say which you prefer.
 * **`E0310`** if you write a generic wrapper `fn boxed<'a, T: FromField<'a>>(t: T) -> Box<dyn Any>`. Resolve by re-reading Project 11 Lab 2 and ask: should a record-borrowing value ever be `'static`?
 * **`E0507` cannot move out of `self.buf`** when you try `let line = self.buf; self.buf = String::new();` to "reset" it. Use `clear()`; know why `mem::take` is the wrong tool here (it throws away the capacity you are trying to reuse).
 
@@ -258,7 +260,7 @@ impl<R: std::io::BufRead> Reader<R> {
 
 <details><summary>Hint 1: nudge — what does `read_line` hand you?</summary>
 
-A `String` you own and keep reusing, containing exactly one *physical* line plus its terminator. A *logical* record may need several physical lines. Think about when you can tell a record is complete: when you have consumed an even number of quote bytes outside the escape rule. Count quotes in the newly appended text only.
+A `String` you own and keep reusing, containing exactly one *physical* line plus its terminator. A *logical* record may need several physical lines. Think about when you can tell a record is complete: it is when the parser is not inside an open quoted field at the end of the buffer. Do *not* decide this by counting quote bytes: in lenient mode `5" pipe,x` has one quote that is literal text, and counting would swallow the following lines. Run the state machine (Hint 2) over the buffer; the record is incomplete only if it ends in the `Quoted` state. Simplest is to rescan the whole buffer after each appended line (quadratic for a huge multi-line field); carrying the state across lines is the optimisation.
 </details>
 
 <details><summary>Hint 2: concept pointer — the quote state machine</summary>

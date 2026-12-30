@@ -171,7 +171,7 @@ fn main() {
 
 **R1 — tokens and errors.** Tokens carry byte spans: `Spanned<Token<'s>> { value, span: Range<usize> }` with `Token::{Num(f64), Ident(&'s str), Plus, Minus, Star, Slash, Caret, LParen, RParen}`. Whitespace is skipped. Numbers are `digits [ '.' digits ]` (so `3`, `3.14`; no leading `.`, no trailing `.`, no exponent, no sign: unary minus is an operator). Identifiers are `[A-Za-z_][A-Za-z0-9_]*`. Anything else is `ParseErrorKind::UnexpectedChar(c)` with the char's span (width `len_utf8`). `ParseError { kind, span }` implements `Display` (see CLI) and `std::error::Error`.
 
-**R2 — shunting-yard.** Precedence, low to high: `+ -` (1, left), `* /` (2, left), unary `-` (3, prefix), `^` (4, **right**). Therefore `-2^2` is `-(2^2)`, `2^3^2` is `2^(3^2)`, `2^-3` is `2^(-3)`, and `a - b - c` is `(a - b) - c`. A `-` is unary when it appears at the start, after `(`, or after another operator. Function calls are an identifier immediately followed by `(`; supported functions `sin cos exp ln`; an unknown name is `UnknownFunction`; an identifier not followed by `(` is a variable. Output `Vec<RpnItem<'s>>`. `to_rpn` validates function names, so `RpnItem::Call` carries a `Func`. Errors: `ExpectedOperand` (at the offending token or end of input), `UnclosedParen` (span of the `(`), `UnmatchedParen` (span of the `)`), `UnknownFunction(String)`, `Empty`.
+**R2 — shunting-yard.** Precedence, low to high: `+ -` (1, left), `* /` (2, left), unary `-` (3, prefix), `^` (4, **right**). Therefore `-2^2` is `-(2^2)`, `2^3^2` is `2^(3^2)`, `2^-3` is `2^(-3)`, and `a - b - c` is `(a - b) - c`. A `-` is unary when it appears at the start, after `(`, or after another operator. Function calls are an identifier whose *next token* is `(` (whitespace between them is fine: `sin (x)` is a call; `x (y)` is therefore `UnknownFunction("x")`); supported functions `sin cos exp ln`; an unknown name is `UnknownFunction`; an identifier not followed by `(` is a variable. Output `Vec<RpnItem<'s>>`. `to_rpn` validates function names, so `RpnItem::Call` carries a `Func`. Errors: `ExpectedOperand` (at the offending token, e.g. `*` in `2 + * 3` or the `)` in `()` and `sin()`; at end of input the span is the empty range at the end of the last token, since `to_rpn` only sees tokens), `ExpectedOperator` (an operand, identifier or `(` directly after an operand, e.g. `1 2`, `sin x`, `2 (3)`; span of the offending token; `to_rpn` must detect this itself because RPN items carry no spans), `UnclosedParen` (span of the `(`), `UnmatchedParen` (span of the `)`), `UnknownFunction(String)`, `Empty`.
 
 **R3 — AST, `FromStr`, `Display`.** `Expr` is exactly:
 
@@ -181,16 +181,17 @@ pub enum Expr { Num(f64), Var(String), Neg(Box<Expr>),
                 Div(Box<Expr>, Box<Expr>), Pow(Box<Expr>, Box<Expr>), Call(Func, Box<Expr>) }
 ```
 
-`build_ast` consumes the RPN with a stack and reports a leftover or missing operand as `ParseError`. It also enforces `MAX_DEPTH = 1_000`: a tree deeper than that is `ParseErrorKind::TooDeep` (carry each node's depth alongside it on the stack). This protects `eval`, `Display`, and the compiler-generated `Drop`, which all recurse. `Display`: spaces around `+` and `-` only (`2*x + 3`), no spaces for `* / ^`; **parentheses exactly where needed** so that `parse(&e.to_string())` yields an identical tree for any tree with non-negative numbers, with one aesthetic exception: a negative exponent (or any `Neg`) as the right operand of `^` is always parenthesized (`c^(-2)`). A negative `Num` (produced by simplification) is printed like `Neg`: `(-2)^2`.
+`build_ast` consumes the RPN with a stack and reports a leftover operand as `ExpectedOperator`, a missing operand as `ExpectedOperand`, and an empty RPN as `Empty` (RPN items carry no spans, so these errors use the span `0..0`; they cannot occur on `to_rpn` output and exist so the function is total). It also enforces `MAX_DEPTH = 256` (a leaf has depth 1): a tree deeper than that is `ParseErrorKind::TooDeep` (carry each node's depth alongside it on the stack, and check when you create the node, not afterwards). This protects `eval`, `Display`, and the compiler-generated `Drop`, which all recurse. The limit is deliberately small: a debug-build `eval` frame is a couple of KB and a `cargo test` thread has a 2 MiB stack, so a natural `eval` overflows somewhere above ~800 levels; `diff` can also roughly double the depth of what you then evaluate. `Display`: spaces around `+` and `-` only (`2*x + 3`), no spaces for `* / ^`; **parentheses exactly where needed** so that `parse(&e.to_string())` yields an identical tree for any tree with non-negative numbers, with one aesthetic exception: a negative exponent (or any `Neg`) as the right operand of `^` is always parenthesized (`c^(-2)`). A negative `Num` (produced by simplification) is printed like `Neg`: `(-2)^2`.
 
 ```text
 3 + 4 * 2 / (1 - 5) ^ 2 ^ 3   ->  rpn:   3 4 2 * 1 5 - 2 3 ^ ^ / +
                                   print: 3 + 4*2/(1 - 5)^2^3
 -(a+b)*c^-2                   ->  print: -(a + b)*c^(-2)
+-(-x)                         ->  print: --x
 a-(b-c)  a*(b*c)  (2^3)^2     ->  print: a - (b - c)   a*(b*c)   (2^3)^2     (all parentheses needed)
 ```
 
-**R4 — evaluation.** `type Env = HashMap<String, f64>`; `eval(&self, &Env) -> Result<f64, EvalError>`. Errors: `Unbound(String)`, `DivideByZero` (divisor exactly `0.0`), `Domain { func, arg }` for `ln(x <= 0)`, and for any operation whose result is not finite (`NaN`/`inf`: report which sub-expression). Variable lookup must not allocate: `env.get(name)` with a `&str`.
+**R4 — evaluation.** `type Env = HashMap<String, f64>`; `eval(&self, &Env) -> Result<f64, EvalError>`. Errors: `Unbound(String)`, `DivideByZero` (divisor exactly `0.0`), `Domain { func, arg }` for `ln(x <= 0)`, and `NonFinite(String)` for any other operation whose result is not finite (`NaN`/`inf`, e.g. `exp(1000)`, `0^-1`, `(-8)^(1/3)`; the string is the printed sub-expression). Note `0^-1` is `NonFinite`, not `DivideByZero`. Variable lookup must not allocate: `env.get(name)` with a `&str`.
 
 **R5 — differentiation and simplification.**
 `diff(&self, var: &str) -> Expr` returns the *raw* derivative with exactly these rules (so raw outputs are reproducible):
@@ -203,11 +204,11 @@ a-(b-c)  a*(b*c)  (2^3)^2     ->  print: a - (b - c)   a*(b*c)   (2^3)^2     (al
 | `u + v`, `u - v` | `u' + v'`, `u' - v'` |
 | `u * v` | `u'*v + u*v'` |
 | `u / v` | `(u'*v - u*v')/v^2` |
-| `u ^ n` for a **number** `n` | `(n * u^(n - 1)) * u'` |
+| `u ^ n` for a literal `Expr::Num` `n` | `(n * u^(n - 1)) * u'` |
 | `sin(u)` / `cos(u)` / `exp(u)` / `ln(u)` | `cos(u)*u'` / `-(sin(u)*u')` / `exp(u)*u'` / `u'/u` |
 
-`u ^ v` with a non-numeric exponent is out of scope for `diff`, which therefore returns `Result<Expr, DiffError>` and reports `DiffError::NonConstantExponent` (the general rule is a stretch goal).
-`simplify(self) -> Expr` rewrites **bottom-up** (simplify children first, then the node) with these rules: fold `Neg(Num)`, `Num op Num` (for `/` only if divisor is non-zero, and **never produce a non-finite `Num`: if folding would, leave the node as is**); `--x -> x`; `x + 0`, `0 + x -> x`; `x - 0 -> x`; `0 - x -> -x`; `x - x -> 0` (structural equality); `x * 1`, `1 * x -> x`; `x * 0`, `0 * x -> 0` (documented: assumes finite operands); `0 / x -> 0`; `x / 1 -> x`; `x ^ 1 -> x`; `x ^ 0 -> 1`. Properties: idempotent (`simplify(simplify(e)) == simplify(e)`) and semantics-preserving (same `eval` result on random environments where both sides evaluate).
+`u ^ v` whose exponent is not a literal `Expr::Num` node is out of scope for `diff` (the general rule is a stretch goal), so `diff` returns `Result<Expr, DiffError>` and reports `DiffError::NonConstantExponent`. This includes `x^-2`, whose exponent parses as `Neg(Num(2.0))`; the CLI prints it as an error and exits 1.
+`simplify(self) -> Expr` rewrites **bottom-up** (simplify children first, then the node) with these rules: fold `Neg(Num)`, `Num op Num` (all five operators including `^`; for `/` only if divisor is non-zero, and **never produce a non-finite `Num`: if folding would, leave the node as is**); `--x -> x`; `x + 0`, `0 + x -> x`; `x - 0 -> x`; `0 - x -> -x`; `x - x -> 0` (structural equality); `x * 1`, `1 * x -> x`; `x * 0`, `0 * x -> 0` (documented: assumes finite operands); `0 / x -> 0`; `x / 1 -> x`; `x ^ 1 -> x`; `x ^ 0 -> 1`. Every rule's *output* must itself be in simplified form: e.g. `0 - x -> -x` must not build `--y` when `x` is `Neg(y)` (route every `Neg` you build through the same `--x -> x` / `Neg(Num)` logic), otherwise idempotence fails on inputs such as `0 - -(3/0)`. Properties: idempotent (`simplify(simplify(e)) == simplify(e)`) and semantics-preserving (same `eval` result on random environments where both sides evaluate).
 
 **R6 — CLI.**
 
@@ -371,7 +372,7 @@ The two orderings of "a child equal to 1" can be one arm: `(Expr::Num(o), e) | (
 - Every CLI example in R6 is a test (stdout, stderr, and exit code).
 - `eval` and `Display` match on `Expr` without a wildcard arm (`grep -n "_ =>" src/ops.rs src/expr.rs` is reviewed and each hit justified in a comment).
 - `simplify` contains no `.clone()` (`grep -n "clone()" src/ops.rs` shows only `diff`'s commented ones).
-- A 100 000-term sum `1+1+...+1` returns `Err(TooDeep)` (not a crash) while a 900-term sum evaluates correctly, in a normal debug-mode test thread.
+- A 100 000-term sum `1+1+...+1` returns `Err(TooDeep)` (not a crash) while a 200-term sum evaluates correctly, in a normal debug-mode test thread.
 - `DESIGN.md` answers every Think-first and Reflection question.
 
 ## Reflection (write in DESIGN.md)

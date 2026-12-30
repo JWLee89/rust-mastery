@@ -34,7 +34,7 @@ which is where "who owns this text?" gets real.
 3. **No `clone()` of the inputs or of lines.** Edits borrow from the inputs. (One legitimate exception: Myers' snapshot of the `V` array per round. Write a comment saying *why that one is not a symptom of fighting the borrow checker*.)
 4. **No `as` casts between `usize` and `isize` without a comment stating the range proof**, or use `try_from`. Every conversion is either proven or checked.
 5. **The DP table must be a single flat allocation.** No `Vec<Vec<_>>` for the table.
-6. **The library never calls external programs.** (Tests may call `diff` and `patch` as oracles, marked `#[ignore]` if absent.)
+6. **The library never calls external programs.** (Tests may call `diff` and `patch` as oracles, marked `#[ignore]` if absent. Note that macOS ships BSD `diff`, not GNU diff; see the oracle caveats under Acceptance criteria.)
 7. **Bytes in, bytes out.** Do not normalize line endings. `\r` is part of a line.
 
 ### Forbidden shortcuts (and why)
@@ -175,7 +175,7 @@ Also: `read_to_string` on a binary file fails with `InvalidData`. Decide: does `
 **R3.** `pub fn diff_lcs<'a, T: PartialEq>(a: &'a [T], b: &'a [T]) -> Vec<Edit<'a, T>>` using the flat DP table; and `pub fn diff_myers` with the same signature using Myers' algorithm.
 **R4.** Both algorithms return a **minimal** script (same number of `Delete + Insert`, equal to `a.len() + b.len() - 2 * lcs_len`). They may differ in *which* minimal script; but in both, **within every maximal run of non-`Keep` edits, all `Delete`s precede all `Insert`s**.
 **R5.** `pub fn diff_lines<'a>(a: &'a str, b: &'a str) -> Vec<Edit<'a, str>>`: lines are produced by `split_inclusive('\n')`, compared *with* terminator (so `"x"` and `"x\n"` differ).
-**R6.** Common prefix and suffix are trimmed before running either algorithm; the result is identical to running without trimming (test it).
+**R6.** Common prefix and suffix are trimmed before running either algorithm; the result is *not* required to be identical to running without trimming (on repeated items the two can legitimately pick different minimal scripts; measure how often on your LCG inputs). Test instead that the trimmed run is a valid reconstruction with the same minimal `Delete + Insert` count as the untrimmed run, and that the trimmed prefix and suffix come back as `Keep`s.
 
 ### Unified diff
 
@@ -206,8 +206,8 @@ Rules: no timestamps. Hunk header `@@ -S,L +S,L @@`; if a length is `1` the `,L`
 ### CLI
 
 **R12.** `diffy diff [-U N] [--algo lcs|myers] A B` (default `-U 3`, `myers`); exit 0 same, 1 different, 2 trouble (matches `diff`).
-`diffy patch FILE PATCHFILE [-o OUT]` writes to stdout unless `-o`. `diffy stat A B` prints `+added -removed ~hunks`.
-`diffy lcs-table A B` (LCS only) prints the memory the table would need and **refuses** above 256 MiB with a message suggesting `--algo myers`.
+`diffy patch FILE PATCHFILE [-o OUT]` writes to stdout unless `-o`. `diffy stat A B` prints `+added -removed ~hunks` (hunks counted with the default `-U 3`).
+`diffy lcs-table A B` (LCS only) prints the memory the table would need (untrimmed: `(n+1) * (m+1) * 4` bytes for `u32` cells, `n`/`m` in lines) and **refuses** above 256 MiB with a message suggesting `--algo myers`.
 I/O errors name the path: `diffy: cannot read 'x.txt': No such file or directory (os error 2)`.
 
 ## Milestones
@@ -215,7 +215,7 @@ I/O errors name the path: `diffy: cannot read 'x.txt': No such file or directory
 | # | What | Done when |
 |---|---|---|
 | M1 | `Table`, `lcs_len`, `diff_lcs`, `diff_lines`, R4 normalization | Reconstruction property holds on random inputs; `lcs_len` matches `diff_lcs` |
-| M2 | Unified output (`write_unified`), hunk grouping, no-newline marker | Golden tests; byte-identical to `diff -u` (modulo headers) on 20 fixtures (oracle test) |
+| M2 | Unified output (`write_unified`), hunk grouping, no-newline marker | Golden tests; byte-identical to `diff -u` (modulo headers) on 20 fixtures whose minimal script is unique (oracle test, see Acceptance) |
 | M3 | `diff_myers` with trace and backtrack; prefix/suffix trimming | Same `D` as LCS on 2000 random pairs; 20k-line files with 50 changes diff in <100 ms (release) |
 | M4 | `Patch::parse` and `apply` | `apply(parse(unified(diff(a,b))), a) == b` for 2000 random pairs; all error kinds tested |
 | M5 | CLI, file errors, memory guard, DESIGN.md | CLI golden tests incl. exit codes; DESIGN.md answers all "Think first" prompts |
@@ -338,7 +338,7 @@ Track `(old_line, new_line)` counters while iterating edits with `enumerate`. Ma
 
 <details><summary>Hint 6: the apply loop (shape of solution)</summary>
 
-Split `original` once with `split_inclusive('\n')` into a `Vec<&str>`. Keep a cursor into it. For each hunk: copy untouched lines up to `old_start - 1` (remember the `-0,0` convention), then walk the hunk lines checking `Context`/`Delete` against the cursor and pushing `Context`/`Insert` text to the output; finally copy the tail. Which `&str` are you pushing from `original`, which from the patch text, and why is the `String` result unaffected by either lifetime?
+Split `original` once with `split_inclusive('\n')` into a `Vec<&str>`. Keep a cursor into it. For each hunk: copy untouched lines up to the hunk's first old line (that is `old_start - 1` lines when `old_len > 0`, but `old_start` lines when `old_len == 0`, as in a pure insertion with `-U0`: the start of an empty range is the line *before* it, and `-0,0` is the same rule at the top of the file), then walk the hunk lines checking `Context`/`Delete` against the cursor and pushing `Context`/`Insert` text to the output; finally copy the tail. Which `&str` are you pushing from `original`, which from the patch text, and why is the `String` result unaffected by either lifetime?
 </details>
 
 <details><summary>Hint 7: a deterministic random generator for tests</summary>
@@ -354,7 +354,7 @@ An LCG with constants `6364136223846793005` and `1442695040888963407`; take the 
 * **Round trip**: `Patch::parse(write_unified(diff_lines(a, b)))?.apply(a) == b` for 2000 LCG text pairs incl. no-trailing-newline, empty files, `\r\n`, and repeated lines.
 * Edge cases as named tests: both empty; `a` empty; `b` empty; identical (no output); completely different; one-char change in a one-line file without newline; first line changed; last line changed; two changes exactly `2*context` apart (merged) and `2*context + 1` apart (split); context 0.
 * Patch error tests: wrong context, wrong deleted line, hunk past end of file, header count mismatch, garbage before the first `---`.
-* Oracle tests (`#[ignore]` with a reason if `diff`/`patch` are missing): your unified output equals GNU `diff -u` (after normalizing the two header lines) on at least 20 fixtures; `patch` applies your output cleanly.
+* Oracle tests (`#[ignore]` with a reason if `diff`/`patch` are missing): your unified output equals `diff -u` (after normalizing the two header lines) on at least 20 fixtures; `patch` applies your output cleanly. Oracle caveats, all verified: (1) many minimal scripts can exist when lines repeat, and `diff` picks among them by its own rules (in a trial with 3-letter alphabets roughly one pair in five differed from a correct minimal script), so byte-identical fixtures must have a *unique* minimal script (for example distinct lines, edited in a few places); for repeated-line fixtures compare only the number of changed lines and that `patch` applies. (2) macOS `diff` is Apple's BSD-derived one, not GNU: it matches the rules in R7 except that with `-U0` an empty range at the very top of a non-empty file is written `-1,0` / `+1,0` instead of GNU's `-0,0` / `+0,0`. Keep `-0,0` (the GNU convention in R7) and skip or special-case that one fixture class when the oracle is BSD (`diff --version` tells them apart).
 * Performance (release): two 20 000-line files with 50 scattered changes diff with Myers in under 100 ms; `diffy lcs-table` on them reports the table size and refuses.
 * No `Vec<Vec<` in `src/table.rs`; `grep -rnE 'unwrap\(|expect\(' src/` prints nothing outside `// invariant:` lines; every `as` between integer types has an adjacent comment or is gone.
 * Miri is not required (no `unsafe`): say so in DESIGN.md, and say what *would* make you reach for it in this project (for example, replacing the bounds-checked `Table` index with `get_unchecked`).

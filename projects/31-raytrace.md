@@ -149,7 +149,7 @@ fn main() {
 
 ## Requirements
 
-**R1 — Output.** `raytrace --width 400 --height 225 --spp 16 --scene three-spheres --engine bvh --threads 8 --out img.ppm`. Writes binary PPM (`P6\n<w> <h>\n255\n` + `w*h*3` bytes, top row first). Arguments parsed by hand (no `clap`); unknown flags are an error with usage text and exit code 2. `--hash` additionally prints the FNV-1a 64 of the pixel bytes as 16 hex digits.
+**R1 — Output.** `raytrace --width 400 --height 225 --spp 16 --scene three-spheres --engine bvh --threads 8 --out img.ppm`. Writes binary PPM (`P6\n<w> <h>\n255\n` + `w*h*3` bytes, top row first). Arguments parsed by hand (no `clap`); unknown flags are an error with usage text and exit code 2. `--out` defaults to `out.ppm` if omitted (document your choice); `--hash` additionally prints the FNV-1a 64 of the pixel bytes as 16 hex digits.
 
 **R2 — Maths.** `Vec3` (`Copy`) with `+ - * /` (by `f64`), component `Mul<Vec3>`, `Neg`, `AddAssign`, `dot`, `cross`, `length`, `unit`. `unit` on a zero or non-finite vector must not silently produce NaN: decide between `Option<Vec3>`, a documented precondition with `debug_assert!`, or a `NonZero`-style newtype (see Decisions). `Ray { origin, dir }` with `at(t)`.
 
@@ -195,7 +195,7 @@ All three must produce **byte-identical images** (same hash) for the same scene 
 - **M1.** *Think first:* Which `Vec3` operations take `self` by value and why is that fine? What does `impl Mul<Vec3> for f64` look like and why is it not `impl Mul<f64> for Vec3`? *Checkpoint:* explain what `a * b` means for `Vec3 * Vec3` in your crate and why you chose it (component-wise? dot? neither?).
 - **M2.** *Think first:* Solve `|o + t d - c|² = r²` on paper. Which root do you want, and in which order do you test them? What are the preconditions on `t_min`/`t_max`? *Checkpoint:* why is `t > 0` the wrong test and what size of epsilon works for your scene scale?
 - **M3.** *Think first:* What is `Hit.material`: a reference (`&'a Material`, so `Hit<'a>`), a clone, or an index? Compare lifetimes, size of `Hit`, and what each does to the `dyn` signature. *Checkpoint:* where does recursion depth live (parameter vs field), and what does the compiler do about stack use at depth 5 vs 50?
-- **M4.** *Think first:* Predict, with reasons, which of `dyn` and `enum` is faster for 1 000 spheres and by how much. Write the number down. *Checkpoint:* compare with your measurement; if wrong, find out *why* (inlining? branch prediction? memory layout?).
+- **M4.** *Think first:* Predict, with reasons, which of `dyn` and `enum` is faster for 1 000 spheres and by how much. Write the number down. *Checkpoint:* compare with your measurement; if wrong, find out *why* (inlining? branch prediction? memory layout?). The two may land within noise of each other (a reference build measured them within a few percent at 1 000 spheres, because the cost is dominated by the sphere maths and a linear scan predicts the indirect call well), so use the median of 5 and say honestly when the difference is not significant.
 - **M5.** *Think first:* What is the type of a BVH node and how do children refer to each other? What do you do with an unbounded `Plane`? How do you split — by median index, by centroid midpoint, by SAH (stretch)? *Checkpoint:* what is the traversal order and why does visiting the nearer child first (and passing the shrunk `t_max`) matter?
 - **M6.** *Think first:* Who owns the framebuffer, and what type does each thread receive? Static partition (thread *i* gets rows *i*, *i+N*, …) or dynamic (shared queue of bands)? Write which shared state each design needs. *Checkpoint:* why is the claim counter's memory ordering allowed to be `Relaxed`, and what synchronises the *pixel writes* with the main thread reading them afterwards?
 - **M7.** *Think first:* Write the hypothesis ("90% of time is in `Sphere::hit`"). *Checkpoint:* what did the profile say, and was it the function you expected?
@@ -240,7 +240,7 @@ pub fn render_band(scene: &Scene, cam: &Camera, y0: usize, rows: &mut [u8], opts
 - **E0499 cannot borrow as mutable more than once** (Lab 5), and **E0502** when you write rows into `buf` while another closure reads its length: take `let width = …;` before splitting.
 - **E0689 can't call method `sqrt` on ambiguous numeric type `{float}`**: `let x = 2.0; x.sqrt()` needs `2.0_f64`. Shape: annotate the literal or the binding.
 - **E0277 cannot multiply `{float}` by `Vec3`** until you write `impl Mul<Vec3> for f64`: the compiler is right that no impl exists. Writing it in *your* crate is permitted by the orphan rule even though `f64` and `Mul` are foreign; find out why (hint: look at where `Vec3` appears in the impl header).
-- **E0507 cannot move out of a shared reference** when you pattern-match `Shape::Sphere(s)` on `&Shape` and use `s` by value. Shape: match on `&Shape`, bind `&Sphere`, call `&self` methods.
+- **E0507 cannot move out of a shared reference** when you write `match *shape { Shape::Sphere(s) => … }` on a `&Shape` and the payload is not `Copy`. (Plain `match shape { Shape::Sphere(s) => … }` binds `s: &Sphere` through default binding modes and compiles; passing that `s` where a `Sphere` is expected is E0308 instead.) Shape: match on the reference, bind `&Sphere`, call `&self` methods.
 - **Overflow of `usize` pixel indices**: `(y * width + x) * 3` as `u32` silently wraps in release for big images. Shape: stay in `usize`; convert coordinates once with `usize::try_from`.
 
 ### Hints
@@ -279,7 +279,7 @@ Run each configuration 5 times, discard the first (cold caches), report the medi
 - `cargo clippy --all-targets -- -D warnings` clean; **no `unsafe`** in the crate.
 - **Performance evidence:** a table in `DESIGN.md` of (engine × threads × build-profile) with ms/frame and rays/s; BVH ≥ 5× over brute force on `many-spheres --n 2000`; parallel speedup within 70% of the core count at 4 cores *or* a profiler-backed explanation (what is the serial part?).
 - A profile (samply flamegraph or text report) identifying the top function and what you changed because of it.
-- Allocation check: after the scene is built, rendering performs a bounded number of allocations independent of image size (count with a wrapper `GlobalAlloc` in a test; explain the constant).
+- Allocation check: after the scene is built, rendering performs a bounded number of allocations independent of image size (count with a wrapper `GlobalAlloc` in a test; explain the constant). The counting allocator is process-global, so put this test alone in its own `tests/alloc.rs` file (each `tests/*.rs` is a separate process) and make it the only `#[test]` there, or other tests running in parallel will inflate the count. Implementing `GlobalAlloc` needs `unsafe` in that test file; the "no `unsafe`" rule applies to the library and binaries, not to this one test harness.
 
 ---
 

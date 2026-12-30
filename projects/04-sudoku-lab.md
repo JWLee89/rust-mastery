@@ -146,20 +146,20 @@ fn main() { let mut v = Vec::new(); go(&mut v, 2); println!("{}", v.len()); }
 
 ## Requirements
 
-**R1 — types.** `Cell(u8)` (0 = empty, 1..=9 digits; the field is private; `Cell::new(u8) -> Option<Cell>`, `Cell::EMPTY`, `Cell::digit(self) -> Option<u8>`). `Pos { row, col }` (both `0..9`), `Pos::box_index()`, `Pos::peers()` (the 20 distinct cells sharing a unit, excluding itself). `Candidates(u16)`: bits 0..9 for digits 1..=9; `ALL`, `EMPTY`, `contains`, `insert`, `remove`, `len`, `single() -> Option<u8>`, `iter()` in ascending order, and `BitAnd`, `BitOr`, `Not`. **Invariant:** bits 9..16 are always zero (state it; test it after `!`). `Board { cells: [[Cell; 9]; 9] }` derives `Clone, Copy, PartialEq, Eq, Debug`, with `Index<Pos>` and `IndexMut<Pos>`.
+**R1 — types.** `Cell(u8)` (0 = empty, 1..=9 digits; the field is private; `Cell::new(u8) -> Option<Cell>`, `Cell::EMPTY`, `Cell::digit(self) -> Option<u8>`). `Pos { row, col }` (both `0..9`), `Pos::box_index()`, `Pos::peers()` (the 20 distinct cells sharing a unit, excluding itself). `Candidates(u16)`: bits 0..9 for digits 1..=9; `ALL`, `EMPTY`, `contains`, `insert`, `remove`, `len`, `is_empty` (required: `len` without `is_empty` fails `clippy::len_without_is_empty` under `-D warnings`), `single() -> Option<u8>`, `iter()` in ascending order, and `BitAnd`, `BitOr`, `Not`. **Invariant:** bits 9..16 are always zero (state it; test it after `!`). `Board { cells: [[Cell; 9]; 9] }` derives `Clone, Copy, PartialEq, Eq, Debug`, with `Index<Pos>` and `IndexMut<Pos>`.
 
 **R2 — parse and print.** `impl FromStr for Board`: ignore whitespace; `.` or `0` is empty; `1`-`9` are digits; anything else is `ParseBoardError::BadChar { ch, index }` (index counts non-whitespace characters); any count other than 81 is `ParseBoardError::Length { found }`. `Display`: nine lines of nine characters using `.` for empty; with the alternate flag (`{:#}`) a grid with `|` and `-` separators between boxes. Round trip: `b.to_string().parse() == Ok(b)`.
 
-**R3 — units and validation.** `Board::row(r)`, `col(c)`, `box_(b)` and a general `unit(Unit)` each return `impl Iterator<Item = Cell>` borrowing the board; `Board::empties()` yields `Pos` of empty cells in row-major order. `Board::conflicts() -> Vec<Conflict>` where `Conflict { unit: Unit, digit: u8, first: Pos, second: Pos }` lists every duplicated digit within a unit (a given digit appearing three times in a row yields at least the pairs you can justify; document your rule). `is_valid()` is `conflicts().is_empty()` without allocating (find a way); `is_solved()` is valid and has no empties.
+**R3 — units and validation.** `Board::row(r)`, `col(c)`, `box_(b)` and a general `unit(Unit)` each return `impl Iterator<Item = Cell>` borrowing the board; `Board::empties()` yields `Pos` of empty cells in row-major order. `Board::conflicts() -> Vec<Conflict>` where `Conflict { unit: Unit, digit: u8, first: Pos, second: Pos }` (derive `Clone, Copy, PartialEq, Eq, Debug` on `Unit` and `Conflict` so tests can compare them) lists every duplicated digit within a unit (a given digit appearing three times in a row yields at least the pairs you can justify; document your rule). `is_valid()` is `conflicts().is_empty()` without allocating (find a way); `is_solved()` is valid and has no empties.
 
 **R4 — three naive solvers.** All try the first empty cell in row-major order and digits ascending, and all return the **same** solution and the **same** `Stats::nodes` (a node = one digit placement attempt that passed the legality check):
 - `solve_by_value(board: Board, stats: &mut Stats) -> Option<Board>` (copy a snapshot per level);
 - `solve_in_place(board: &mut Board, stats: &mut Stats) -> bool` (place, recurse, unplace);
 - `solve_iterative(board: &mut Board, stats: &mut Stats) -> bool` (no recursion; explicit `Vec<Frame>` of `{ pos, next_digit }` pre-sized to 81).
 
-**R5 — fast solver.** `State` holds the board plus `rows`, `cols`, `boxes: [Candidates; 9]` of **used** digits (or free digits; choose and justify). Candidate set of a cell = intersection of the three complements. Strategy: (1) propagate naked singles to a fixed point; (2) pick the empty cell with the fewest candidates (`min_by_key`); (3) recurse over its candidates with a snapshot of `State` (it is `Copy`). API: `solutions(board: &Board, limit: usize) -> Vec<Board>` (stops after `limit`), plus `classify(board) -> Solutions { None, Unique(Board), Multiple(Board, Board) }`. A contradiction found during propagation (a cell with zero candidates) backtracks immediately.
+**R5 — fast solver.** `State` holds the board plus `rows`, `cols`, `boxes: [Candidates; 9]` of **used** digits (or free digits; choose and justify). Candidate set of a cell = intersection of the three complements. Strategy: (1) propagate naked singles to a fixed point; (2) pick the empty cell with the fewest candidates (`min_by_key`); (3) recurse over its candidates with a snapshot of `State` (it is `Copy`). API: `solutions(board: &Board, limit: usize) -> Vec<Board>` (stops after `limit`), plus `classify(board) -> Solutions { None, Unique(Board), Multiple(Board, Board) }`. A contradiction found during propagation (a cell with zero candidates) backtracks immediately. Building the `State` from the givens must itself detect duplicate givens (placing a digit already in the row, column, or box mask): such a board has no solutions, so `solutions` returns an empty `Vec` and `classify` returns `Solutions::None`, never a panic.
 
-**R6 — CLI.** `sudoku check FILE`, `sudoku solve [--algo naive|inplace|iterative|fast] FILE`, `sudoku count FILE` (prints 0, 1, or "2+"), `sudoku bench FILE` (runs all algorithms, prints a table). `FILE` may be `-` for stdin. Exit 0 on success/solved, 1 on invalid or unsolvable, 2 on usage or parse error.
+**R6 — CLI.** `sudoku check FILE`, `sudoku solve [--algo naive|inplace|iterative|fast] FILE` (the flag may appear before or after `FILE`; default `fast`; the `nodes: N` line is printed on stdout after the grid for the three naive algorithms, and `fast` prints no `nodes` line unless you count its nodes too), `sudoku count FILE` (prints 0, 1, or "2+"), `sudoku bench FILE` (runs all algorithms, prints a table). `FILE` may be `-` for stdin. Exit 0 on success/solved, 1 on invalid or unsolvable, 2 on usage or parse error. For `count`, print the count and exit 0 for 1 or "2+", and exit 1 for 0 (unsolvable).
 
 ```text
 $ cat wiki.txt
@@ -230,7 +230,7 @@ impl Cell { pub const EMPTY: Cell; pub fn new(d: u8) -> Option<Cell>; pub fn dig
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct Candidates(u16);
 impl Candidates {
     pub const ALL: Candidates;
-    pub fn contains(self, d: u8) -> bool;  pub fn insert(&mut self, d: u8);  pub fn len(self) -> u32;
+    pub fn contains(self, d: u8) -> bool;  pub fn insert(&mut self, d: u8);  pub fn len(self) -> u32;  pub fn is_empty(self) -> bool;
     pub fn single(self) -> Option<u8>;     pub fn iter(self) -> impl Iterator<Item = u8>;
 }
 impl BitAnd for Candidates { /* Output = Candidates */ }   impl Not for Candidates { /* mask to 9 bits */ }
@@ -238,7 +238,7 @@ impl BitAnd for Candidates { /* Output = Candidates */ }   impl Not for Candidat
 // src/board.rs
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct Pos { pub row: usize, pub col: usize }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct Board { cells: [[Cell; 9]; 9] }
-pub enum Unit { Row(usize), Col(usize), Box(usize) }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)] pub enum Unit { Row(usize), Col(usize), Box(usize) }  // Conflict derives the same
 impl Board {
     pub fn unit(&self, u: Unit) -> impl Iterator<Item = Cell>;
     pub fn empties(&self) -> impl Iterator<Item = Pos>;
@@ -248,7 +248,7 @@ impl Index<Pos> for Board { type Output = Cell; /* ... */ }   impl IndexMut<Pos>
 impl FromStr for Board { type Err = ParseBoardError; /* ... */ }
 
 // src/naive.rs
-#[derive(Default)] pub struct Stats { pub nodes: u64, pub backtracks: u64 }
+#[derive(Default)] pub struct Stats { pub nodes: u64, pub backtracks: u64 }  // backtracks = number of un-placements; not part of the cross-solver equality check
 pub fn solve_by_value(board: Board, stats: &mut Stats) -> Option<Board>;
 pub fn solve_in_place(board: &mut Board, stats: &mut Stats) -> bool;
 pub fn solve_iterative(board: &mut Board, stats: &mut Stats) -> bool;
@@ -298,16 +298,16 @@ A recursive call's locals are a stack frame; an explicit `Frame` is that frame a
 
 <details><summary>Hint 4: M5 propagation (shape of solution)</summary>
 
-`candidates(pos) = !(rows[r] | cols[c] | boxes[b])` if the masks hold *used* digits. Loop `changed = true`: for each empty cell compute candidates; zero means contradiction (return early); exactly one (`single()`) means place it, update the three masks, and set `changed`. The `Option` from `single()` is the whole control flow: `if let Some(d) = cands.single()`. Choosing the branch cell is `empties().min_by_key(|p| candidates(p).len())`: look up what `min_by_key` returns when the iterator is empty and what that means for "solved".
+If the masks hold *used* digits, a cell's candidates are the complement of the union of its three masks (this is why `Not` must mask to 9 bits). Repeat while something changed: for each empty cell compute candidates; none means contradiction (return early); exactly one (`single()`) means place it and update the masks. The `Option` from `single()` drives the control flow. Choosing the branch cell is `empties().min_by_key(|p| candidates(p).len())`: look up what `min_by_key` returns when the iterator is empty and what that means for "solved".
 </details>
 
 ## Acceptance criteria
 
 - `cargo test` and `cargo test --release` pass; `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` clean.
 - Tests that must exist: parse error cases (80 chars, 82 chars, letter in the middle, with and without embedded newlines); `Display`/`FromStr` round trip; `Candidates` invariant after `!`, `single` on empty/one/many; each `Unit` iterator yields exactly the expected 9 cells for every index (compare against a hand-written table); `conflicts` on a puzzle with a row duplicate, a column duplicate, and a box duplicate; three naive solvers agree on solution and `nodes` for at least 20 puzzles (two calibration puzzles included); in-place failed search leaves the board unchanged; `solutions(&empty_board, 2).len() == 2`; a puzzle with 16 givens classified `Multiple`; an invalid puzzle (duplicate givens) is `None` without panicking.
-- **No-alloc check:** `tests/alloc.rs` installs a counting `#[global_allocator]` (wrap `std::alloc::System`; count calls to `alloc`, `alloc_zeroed` and `realloc` in an `AtomicUsize` (a `Vec` that grows calls `realloc`, so counting only `alloc` would miss it): this needs a small `unsafe impl GlobalAlloc`, the only `unsafe` in the project, and your `src/` stays `forbid(unsafe_code)`) and asserts that `solve_in_place` on the second calibration puzzle performs zero allocations between start and end of the call, and that `solve_iterative` allocates at most once.
+- **No-alloc check:** `tests/alloc.rs` installs a counting `#[global_allocator]` (wrap `std::alloc::System`; count calls to `alloc`, `alloc_zeroed` and `realloc` in a counter (a `Vec` that grows calls `realloc`, so counting only `alloc` would miss it): this needs a small `unsafe impl GlobalAlloc`, the only `unsafe` in the project, and your `src/` stays `forbid(unsafe_code)`) and asserts that `solve_in_place` on the second calibration puzzle performs zero allocations between start and end of the call, and that `solve_iterative` allocates at most once. **Parallel-test trap:** `cargo test` runs tests on several threads and the harness itself allocates, so a single global counter shared with other tests (or with the harness) races and gives flaky nonzero counts. Keep both assertions in one `#[test]` function in `tests/alloc.rs` (no other tests in that file), or count per thread with a `thread_local!` whose initializer is a `const` `Cell<usize>` (it must not allocate itself).
 - In `--release`, the third calibration puzzle is solved by the fast solver in under 100 ms.
-- `grep -n "clone()" src/` returns nothing for `Board`; `grep -nE "unwrap\(|expect\(" src/` returns nothing outside tests.
+- `grep -rn "clone()" src/` returns nothing for `Board`; `grep -rnE "unwrap\(|expect\(" src/` returns nothing outside tests.
 - `DESIGN.md` includes the benchmark table (algorithm, nodes, time, allocations) and answers to every Think-first and Reflection question.
 
 ## Reflection (write in DESIGN.md)

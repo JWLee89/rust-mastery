@@ -128,11 +128,11 @@ Type a trait `Bag: Any { fn len(&self) -> usize; }`, a generic struct `Items<T>(
 
 **R3. Despawn removes all components.** `despawn(e)` must delete `e`'s components from *every* storage without knowing their types at the call site.
 
-**R4. Queries.** All return `impl Iterator`:
+**R4. Queries.** All return `impl Iterator` (the `query2_mut*` forms wrap it in `Result`, see below):
 * `query::<A>() -> Item = (Entity, &A)`
 * `query_mut::<A>() -> Item = (Entity, &mut A)`
 * `query2::<A, B>() -> Item = (Entity, &A, &B)` (entities having both)
-* `query2_mut::<A, B>() -> Item = (Entity, &mut A, &B)` and `query2_mut_mut::<A, B>() -> Item = (Entity, &mut A, &mut B)`. If `A` and `B` are the same type, return `Err(EcsError::AliasedQuery)` (you cannot make an iterator of two `&mut` to the same storage). Document why this is a runtime check and not a compile-time one.
+* `query2_mut::<A, B>() -> Result<impl Iterator<Item = (Entity, &mut A, &B)>, EcsError>` and `query2_mut_mut::<A, B>()` (item `(Entity, &mut A, &mut B)`, same `Result` shape). If a component type has never been inserted, the query must yield an empty iterator, not an error (your lazily-creating storage step must not borrow the map twice). If `A` and `B` are the same type, return `Err(EcsError::AliasedQuery)` (you cannot make an iterator of two `&mut` to the same storage). Document why this is a runtime check and not a compile-time one.
 
 Order of iteration: by increasing storage position (v1: whatever the map gives, document it; v2: dense order).
 
@@ -191,8 +191,8 @@ impl World {
     pub fn query<C: Component>(&self) -> impl Iterator<Item = (Entity, &C)>;
     pub fn query2_mut<A: Component, B: Component>(&mut self)
         -> Result<impl Iterator<Item = (Entity, &mut A, &B)>, EcsError>;
-    fn storage<C: Component>(&self) -> Option<&SparseSet<C>>;      // the ONLY place that downcasts (shared)
-    fn storage_mut<C: Component>(&mut self) -> &mut SparseSet<C>;  // the ONLY place that downcasts (mut), creating lazily
+    fn storage<C: Component>(&self) -> Option<&SparseSet<C>>;      // downcasts (shared)
+    fn storage_mut<C: Component>(&mut self) -> &mut SparseSet<C>;  // downcasts (mut), creating lazily; `query2_mut` must split the map itself, so it downcasts too: keep that to one helper
 }
 
 // schedule.rs
@@ -230,12 +230,12 @@ The map's value type must be *one* type. Which one type can hold a `SparseSet<Po
 
 <details><summary>Hint 3: concept pointer — two mutable borrows</summary>
 
-You need an API that takes *several keys at once* and returns *several `&mut` at once*; the map can check at runtime that the keys differ. Read the docs of the std method from Lab 3 and note the panic/`None` conditions. For the Vec-based alternative, `split_at_mut` makes two disjoint sub-slices.
+You need an API that takes *several keys at once* and returns *several `&mut` at once*; the map can check at runtime that the keys differ. Read the docs of the std method from Lab 3 and note the conditions: it panics on duplicate keys and yields `None` for absent ones, so create both storages first. For the Vec-based alternative, `split_at_mut` makes two disjoint sub-slices.
 </details>
 
 <details><summary>Hint 4: shape of the solution — the zipped iterator</summary>
 
-For `query2_mut::<A, B>`: take the sparse set of the *smaller* side as the driver, iterate its `(Entity, &mut A)` pairs, and for each entity ask the other (shared) storage `get(entity)`; `filter_map` out the misses. The returned iterator's lifetime is that of the `&mut self` borrow, and it holds both storage borrows. No `unsafe` needed because `&mut A`-storage and `&B`-storage came out of the map as *different* borrows.
+For `query2_mut::<A, B>`: the driver must be the *mutable* side `A` (you cannot drive from `B` and call `get_mut` on `A` per item without `unsafe`, so the "iterate the smaller set" optimisation is only available for `query2`). Iterate `A`'s `(Entity, &mut A)` pairs, and for each entity ask the other (shared) storage `get(entity)`; `filter_map` out the misses. The returned iterator's lifetime is that of the `&mut self` borrow, and it holds both storage borrows. No `unsafe` needed because `&mut A`-storage and `&B`-storage came out of the map as *different* borrows.
 </details>
 
 <details><summary>Hint 5: shape of the solution — erased despawn</summary>

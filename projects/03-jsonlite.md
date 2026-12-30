@@ -131,12 +131,12 @@ fn main() {
 **R1 — data model.** `Value` with `Null, Bool(bool), Number(f64), String(String), Array(Vec<Value>), Object(Vec<(String, Value)>)`. Objects keep **insertion order** and reject duplicate keys. Weigh `Vec<(String, Value)>` against `BTreeMap<String, Value>` and `HashMap`, and record your reasoning in `DESIGN.md`. Derive `Debug, Clone, PartialEq` (what does `PartialEq` mean for `f64` and why not `Eq`?).
 
 **R2 — parser.** `parse(&str) -> Result<Value, ParseError>`; leading and trailing JSON whitespace allowed, anything else after the value is `TrailingCharacters`.
-- Strings: escapes `\" \\ \/ \b \f \n \r \t \uXXXX`; surrogate pairs combine (`😀` is U+1F600); a lone surrogate or invalid hex digit is an error with the position *of the backslash*; raw characters below U+0020 are errors.
-- Numbers: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`, scanned by you, converted afterwards. `-0` is accepted and yields `-0.0`; `01`, `1.`, `.1`, `+1`, `1e`, `-` are errors.
-- Depth limit (default 128, configurable): exceeding it is `DepthExceeded`, **never a stack overflow**.
+- Strings: escapes `\" \\ \/ \b \f \n \r \t \uXXXX`; surrogate pairs combine (`😀` is U+1F600); a lone surrogate (high without a following `\u` low, a high followed by a non-low `\u` escape, or a lone low) or an invalid hex digit is an error with the position *of the backslash that starts the `\u` escape* (for a failed pair, the backslash of the *high* surrogate); raw characters below U+0020 are errors.
+- Numbers: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`, scanned by you, converted afterwards. `-0` is accepted and yields `-0.0`; `01`, `1.`, `.1`, `+1`, `1e`, `-` are errors. Overflow (`1e400` converts to infinity) is an error; underflow (`1e-400`) is accepted and yields `0.0`.
+- Depth limit (default 128, configurable): the number of *nested open containers*; 128 nested `[` parse, the 129th `[` is `DepthExceeded` (reported at that bracket). It is **never a stack overflow**, so choose the limit check so a 1 000-deep or 100 000-deep input fails cleanly. Duplicate keys report `DuplicateKey` at the offset of the second key's opening quote; a raw control character is reported at that character.
 - `ParseError { kind, offset, line, column }`: `offset` is a byte offset, `line` is 1-based, `column` is 1-based and counts **chars** (not bytes) since the last `\n`. `Display`: `expected ',' or ']', found '2' at line 1, column 10`.
 
-**R3 — printer.** `impl fmt::Display for Value`: compact by default (`{"a":[1,2]}`), pretty with the alternate flag (`{:#}`: two-space indent, each array element and object member on its own line, `[]` and `{}` for empty containers). Strings escape `"`, `\`, and control characters (`\n`, `\t`, `\r`, `\b`, `\f`, otherwise `\u00XX`); non-ASCII is emitted verbatim. Numbers use `f64`'s `Display`; non-finite numbers print as `null` (documented). Property: `parse(&v.to_string()) == Ok(v)` for every finite-number `v` your generator makes.
+**R3 — printer.** `impl fmt::Display for Value`: compact by default (`{"a":[1,2]}`), pretty with the alternate flag (`{:#}`: two-space indent, each array element and object member on its own line, `[]` and `{}` for empty containers). Strings escape `"`, `\`, and control characters (`\n`, `\t`, `\r`, `\b`, `\f`, otherwise `\u00XX`); non-ASCII is emitted verbatim. Numbers use `f64`'s `Display`; non-finite numbers print as `null` (documented). Property: `parse(&v.to_string()) == Ok(v)` for every `v` your generator makes (finite numbers only, no duplicate keys within an object, strings drawn from all of ASCII including control characters plus some non-ASCII). The pretty printer's fixed two-space indent comes from `{:#}`; `fmt --indent N` needs your own printing function taking an indent width, which `Display` can call.
 
 **R4 — query language and evaluation.**
 
@@ -146,7 +146,7 @@ path    := "." | segment+
 segment := "." ident | "." string | "[" integer "]"      ident = [A-Za-z_][A-Za-z0-9_]*, string = "..." (JSON escapes)
 ```
 
-`.` is the root; `.a.b[2]` indexes; `[-1]` is the last element; `length` works on arrays, objects (member count), and strings (in **chars**); `keys` works on objects. Evaluation returns `Result<Cow<'v, Value>, QueryError>` so plain paths **borrow** from the document and `length`/`keys` return owned results. `QueryError` carries the path prefix that failed: ``path .users[5]: index 5 out of range (array has 2 elements)``.
+`.` is the root; `.a.b[2]` indexes; `[-1]` is the last element; `length` works on arrays, objects (member count), and strings (in **chars**); `keys` works on objects. Evaluation returns `Result<Cow<'v, Value>, QueryError>` so plain paths **borrow** from the document and `length`/`keys` return owned results. `QueryError` carries the path prefix that failed: ``path .users[5]: index 5 out of range (array has 2 elements)``. The prefix is rendered as written (so `[-3]` on a 2-element array reports `index -3 out of range`). A missing key, a segment applied to the wrong type (`.a` on an array), or `length`/`keys` on an unsupported type are also `QueryError`s with a message of your design that names the prefix.
 
 **R5 — CLI.**
 
@@ -155,6 +155,8 @@ jsonlite parse [FILE]              validate; print "ok" or the error with a care
 jsonlite fmt   [FILE] [--indent N] [--compact]
 jsonlite get   QUERY [FILE]        FILE omitted or "-" means stdin
 ```
+
+Errors go to stderr. The snippet gutter is two spaces, the line number, then ` | `; the caret line uses blanks of the same width in place of the number, and the caret sits under the error column.
 
 ```text
 $ echo '{"users":[{"name":"Ada","langs":["en","fr"]},{"name":"Bo"}],"n":2}' > d.json
@@ -196,7 +198,7 @@ $ jsonlite fmt d.json
 | # | What | Done when |
 |---|---|---|
 | M1 | Cursor, whitespace, literals, `ParseError` with line/column | `null true false` parse; errors have correct positions on ASCII and on `"é"`-containing input |
-| M2 | Numbers and strings (all escapes, surrogates) | Every case in R2 passes, including `-0`, `1e400` (decide: overflow to inf is an error), and `"😀"` |
+| M2 | Numbers and strings (all escapes, surrogates) | Every case in R2 passes, including `-0`, `1e400` (overflow to inf is an error), and `"😀"` |
 | M3 | Arrays and objects, depth limit, `Display` (compact + pretty) | Round-trip property; 1 000-deep input errors with `DepthExceeded` at the default |
 | M4 | Query parser and evaluator with `Cow`; the CLI | The R5 session reproduces exactly |
 | M5 | Borrowed parser `borrowed::Value<'a>` | Same corpus passes; pointer-identity test passes; `parse_borrowed` of a temporary fails to compile (record the error code) |
@@ -301,11 +303,11 @@ One frame per open container: `enum Frame { Array(Vec<Value>), Object { members:
 ## Acceptance criteria
 
 - `cargo test` passes; `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` are clean.
-- A conformance corpus in `tests/corpus/` with at least 25 files named `y_*.json` (must parse) and 25 named `n_*.json` (must fail), including: empty input, `[1,]`, `{"a":1,}`, `01`, `"\x"`, `"\ud800"`, unescaped tab in a string, `[` x 200 (default depth), `{"a":1,"a":2}`, BOM at start (decide and document), lone `-`, `1e400`, and valid inputs with `é`, an emoji, and `\u0000`. The same corpus runs against v1, v2 and the iterative parser.
+- A conformance corpus in `tests/corpus/` with at least 25 files named `y_*.json` (must parse) and 25 named `n_*.json` (must fail), including: empty input, `[1,]`, `{"a":1,}`, `01`, `"\x"`, `"\ud800"`, unescaped tab in a string, `[` x 200 (default depth), `{"a":1,"a":2}`, BOM at start (decide and document), lone `-`, `1e400` (an `n_` file), and valid inputs with `é`, an emoji, and `\u0000`. The same corpus runs against v1, v2 and the iterative parser.
 - Position tests: error at a non-ASCII line reports the right char column; error on line 3 reports line 3.
 - Round trip: for 1 000 randomly generated `Value`s (hand-written PRNG, depth-limited), `parse(&v.to_string()) == Ok(v)` and the same for `{:#}`.
 - Pointer identity: for `r#"{"k":"plain"}"#`, the `Cow` for `"plain"` is `Borrowed` and `s.as_ptr()` lies within `src.as_ptr()..src.as_ptr() + src.len()`.
-- `jsonlite parse` over a 20 MB generated file completes in well under 2 s in `--release` and its peak memory stays reasonable; `get` on it does not clone the tree (check by counting allocations with a counting `GlobalAlloc` in a separate test binary, which needs a small `unsafe impl` and so lives outside the `forbid(unsafe_code)` library crate, or explain why you could not).
+- `jsonlite parse` over a 20 MB generated file completes in well under 2 s in `--release` and its peak memory stays reasonable; `get` on it does not clone the tree (check by counting allocations with a counting `GlobalAlloc` in a separate test binary with exactly one `#[test]` (a global counter races with other tests running in parallel), which needs a small `unsafe impl` and so lives outside the `forbid(unsafe_code)` library crate, or explain why you could not). Generate the file as many small records in one array, not a few huge objects, since the duplicate-key scan is quadratic per object.
 - No `unwrap`, `expect`, `as` casts of lengths, or `[..]` indexing on `&str` without a boundary justification in `src/`.
 - `DESIGN.md` answers all Think-first questions and the Reflection.
 

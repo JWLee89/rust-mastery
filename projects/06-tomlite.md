@@ -183,12 +183,12 @@ Path segments are bare keys only (no quoted segments in v1).
 
 **R4.** Comments: `#` to end of line, anywhere a newline could start (including after a value). `#` inside a string is *not* a comment.
 **R5.** Bare keys `[A-Za-z0-9_-]+`; basic-string keys `"like this"`. Dotted keys (`a.b = 1`) are **out of scope**; they must
-produce the *unsupported* diagnostic (R9), not a generic one.
-**R6.** Strings: `"..."` with escapes `\"`, `\\`, `\n`, `\t`, `\r`, `\uXXXX` (exactly 4 hex digits, must be a valid `char`). A raw newline inside a string is an error.
+produce the *unsupported* diagnostic (R9), not a generic one (the lexer needs a `Dot` token for `[a.b]` headers anyway; the skeleton's `TokenKind` is not exhaustive). The lexer is context-free: a bare word made only of digits and `_` (optionally signed) is an `Int` token, so an all-digit key such as `2024 = 1` or `[2024]` is outside v1; reject it with an ordinary expected-key error, and say so in `DESIGN.md`. A word shaped like `1979-05-27` or `07:32` is a *date* (unsupported); `1.5` is a *float*.
+**R6.** Strings: `"..."` with escapes `\"`, `\\`, `\n`, `\t`, `\r`, `\uXXXX` (exactly 4 hex digits, must be a valid `char`). A raw newline inside a string is an `unterminated string` error (span: opening quote up to, not including, the newline).
 **R7.** Integers: optional `+`/`-`, decimal digits, single `_` between digits (`1_000`). Overflow of `i64` is an error with the
-span of the whole literal. Leading zeros other than `0` itself are an error.
+span of the whole literal. Leading zeros other than `0` itself are an error. A misplaced underscore (`_1`, `1_`, `1__0`, `+_1`) is its own error kind (for example `BadInteger`), reported on the whole literal. `i64::MIN` (`-9223372036854775808`) must parse, so accumulate negatively or widen before checking.
 **R8.** Booleans `true`/`false`; arrays `[1, 2, 3]` may span lines, allow comments between elements and a trailing comma, and may nest.
-Mixed element types are allowed in v1 (stretch goal removes this).
+Mixed element types are allowed in v1 (stretch goal removes this). Nesting deeper than a limit you choose (64 is fine) is a `nesting too deep` error, not a stack overflow: `x = ` followed by 100 000 `[` is hostile input and must return `Err`.
 **R9.** Tables: `[name]` and `[a.b.c]` headers. A header opens a table (creating intermediate tables). Unsupported
 constructs must be *recognized* and rejected with a specific message: floats (`1.5`), dates, inline tables `{}`, array-of-tables `[[x]]`,
 literal strings `'..'`, multi-line strings `"""`.
@@ -197,7 +197,7 @@ literal strings `'..'`, multi-line strings `"""`.
 
 **R10.** `ParseError { kind: ErrorKind, span: Span }` plus optional secondary labels. `ErrorKind` is an enum with at least:
 unexpected character, unterminated string, bad escape, integer overflow, leading zero, expected-X-found-Y, duplicate key,
-table redefinition, key/table type clash (`a = 1` then `[a]`), unsupported feature (with its name).
+table redefinition, key/table type clash (`a = 1` then `[a]`), unsupported feature (with its name), nesting too deep. A malformed underscore needs its own kind too (R7). The kind payload carries the first-definition `Span` for duplicate/redefinition/clash errors; that payload is where the secondary label comes from.
 **R11.** `Span { start: usize, end: usize }` — byte offsets, half-open, `start <= end <= src.len()`.
 **R12.** `ParseError` implements `Display` (one sentence, no position) and `Error`. `LoadError` has variants
 `Io { path: PathBuf, source: io::Error }` and `Parse { path: PathBuf, source: ParseError }`, implements `Error::source()`
@@ -208,7 +208,7 @@ returning the inner error, and `From` is **not** used for `Io` (why? see Think-f
 
 **R14.** `ParseError::render(&self, src: &str, file: &str) -> String` produces exactly this layout (gutter width = number
 of digits of the largest line number printed; columns count `char`s, tabs count as one column; caret count = chars in the span, minimum 1,
-clipped to the line):
+clipped to the line; the source line is printed without its `\r`/`\n`; an empty source line prints as `N |` with no trailing space):
 
 ```text
 error: duplicate key `port`
@@ -223,13 +223,14 @@ error: duplicate key `port`
   | ---- first defined here
 ```
 
-Rules: the primary label uses `^`, secondary labels `-`, secondary snippets are introduced by ` ::: file:line:col`. A
-suggestion renders as a trailing `  = help: ...` line. Errors at end-of-input point at the last position (a caret after the last character).
+Rules: the primary label uses `^`, secondary labels `-`, secondary snippets are introduced by ` ::: file:line:col`. The
+`  |` separator line appears only between snippets (after the primary caret line when a secondary snippet follows, and between the ` :::` header and its source line), never before `= help`. A
+suggestion renders as a trailing `  = help: ...` line (indent = gutter width + 1 spaces); it needs the key text and the offending token's text, so either store a `help: Option<String>` in the kind or rebuild it in `render` from `src`. Errors at end-of-input have the empty span at `src.len()`; the caret sits one column past the last character of the last line (if the file ends in `\n`, that is column 1 of the final empty line). Only the label texts shown above are pinned; choose your own for other kinds.
 
 ### CLI
 
 **R15.** `tomlite check FILE...` prints diagnostics to stderr, exit code `0` (all ok), `1` (a parse error), `2` (I/O or usage error).
-`tomlite get FILE a.b.c` prints the value (strings unquoted, arrays as `[1, 2]`), exit `1` if the path is missing.
+`tomlite get FILE a.b.c` prints the value (strings unquoted, arrays as `[1, 2]`, strings inside arrays quoted; a table value is an exit-`1` error), exit `1` if the path is missing or the file has a parse error (diagnostic on stderr). With several files, `check` exits `2` if any file had an I/O error, else `1` if any had a parse error. `LoadError` does not carry the source text, so the CLI reads the file itself (`fs::read_to_string`), calls `parse`, and renders from that text; give the library a `Document::load(path) -> Result<Document, LoadError>` for the chain tests.
 Example session:
 
 ```text
@@ -425,8 +426,8 @@ For a known-good document `d`, loop `for end in 0..=d.len()`; if `d.is_char_boun
 * Doc tests: `Document::get`, `parse`, and the crate-level example compile and pass (`cargo test --doc`).
 * `cargo clippy --all-targets -- -D warnings` clean. `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` clean.
 * `grep -rnE 'unwrap\(|expect\(|panic!|unreachable!' src/` prints nothing.
-* `tests/` uses only `tomlite::...` public paths. A test or comment demonstrates that `Lexer` is **not** reachable from outside (a `compile_fail,E0603` doc test is a good tool; naming the code stops it passing for an unrelated typo).
-* A plain-string document of 1 MiB parses without more than a handful of allocations per *table entry* (count with a counting `#[global_allocator]` wrapper in a test, or reason about it in DESIGN.md).
+* `tests/` uses only `tomlite::...` public paths. A test or comment demonstrates that `Lexer` is **not** reachable from outside (a `compile_fail,E0603` doc test is a good tool; note that on stable rustdoc the error code is *not* checked, so a doc test claiming `E0599` also passes. Run it once without the `use` line to see it fail, or keep the real code in a comment).
+* A plain-string document of 1 MiB parses without more than a handful of allocations per *table entry* (count with a counting `#[global_allocator]` wrapper in a test, or reason about it in DESIGN.md). The counter is process-global, so put this test alone in its own `tests/alloc.rs` file with a single `#[test]`, or parallel tests will pollute the count. A straightforward implementation measures about 4 allocations per `key = "value"` entry.
 * `LoadError` chain test: for a missing file the chain is `[LoadError, io::Error]`; for bad syntax `[LoadError, ParseError]`.
 
 ## Reflection (write in DESIGN.md)

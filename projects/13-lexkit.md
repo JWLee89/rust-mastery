@@ -183,7 +183,7 @@ fn main() {
 
 **R1. Spans and tokens.** `Span { start: u32, end: u32 }` (byte offsets, `end` exclusive, `Copy`). `Token<'src> { kind: TokenKind, text: &'src str, span: Span }`, with `text == &src[span.start..span.end]` as an invariant (test it). `TokenKind` is a fieldless `Copy` enum covering: `Ident`, `Int`, `Float`, `Str` (the `text` *includes* the quotes; unescaping is a stretch goal), all keywords (`let print return fn if else while true false`), all operators and punctuation in the grammar, and `Eof`. Whitespace and `//` comments are skipped, but still affect offsets.
 
-**R2. Lexer.** `Lexer<'src>` implements `Iterator<Item = Result<Token<'src>, LexError>>` and returns `None` after `Eof` is produced once (decide whether `Eof` is yielded as a token; document). Errors: unterminated string (span covers from the opening quote), unexpected character (span covers that whole char, which may be multi-byte), malformed number (`1.`, `1.2.3`, `12ab`). After an error the lexer must *resume* at the next char so that one run reports several errors.
+**R2. Lexer.** `Lexer<'src>` implements `Iterator<Item = Result<Token<'src>, LexError>>` and returns `None` after `Eof` is produced once (decide whether `Eof` is yielded as a token; document). Errors: unterminated string (span covers from the opening quote), unexpected character (span covers that whole char, which may be multi-byte), malformed number (`1.`, `1.2.3`, `12ab`). An unterminated string's span runs from the opening quote to the end of input; a malformed number's span covers the whole maximal run of ASCII letters, digits, `_` and `.` starting at the first digit (so `1.2.3` and `12ab` are one error each, and `1.` is one error covering `1.`). After an error the lexer must *resume* at the next char (after the span just reported) so that one run reports several errors.
 
 **R3. Numbers and identifiers.** Identifiers: `[A-Za-z_][A-Za-z0-9_]*` (ASCII only; document that non-ASCII identifiers are rejected with `LexError::UnexpectedChar` and the correct multi-byte span). Ints: decimal digits. Floats: digits `.` digits. A keyword is an identifier whose text matches the table exactly.
 
@@ -202,7 +202,7 @@ pub enum Stmt<'src> { Let{..}, Assign{..}, Print(Vec<Expr<'src>>), Return(Option
 
 Literals keep their text unparsed (`Int("42")`); a later pass converts. Say why that is a good (or bad) choice in DESIGN.md.
 
-**R5. Parser.** `Parser<'src>` with `pub fn new(src: &'src str) -> Self` and `pub fn parse_program(&mut self) -> Result<Vec<Stmt<'src>>, Vec<ParseError>>`. Expressions via Pratt parsing using the binding-power table above; statements by recursive descent. On a syntax error, *recover* by skipping to the next `;` or `}` and continue, collecting multiple errors (maximum 20). `ParseError` has a span, a message, and what token text was found.
+**R5. Parser.** `Parser<'src>` with `pub fn new(src: &'src str) -> Self` and `pub fn parse_program(&mut self) -> Result<Vec<Stmt<'src>>, Vec<ParseError>>`. Expressions via Pratt parsing using the binding-power table above; statements by recursive descent. On a syntax error, *recover* by skipping to the next `;` or `}` and continue, collecting multiple errors (maximum 20). `ParseError` has a span, a message, and what token text was found. The lexer's `Result` items must reach the parser too: since `peek` returns a plain `Token`, decide how a `LexError` becomes a `ParseError` (for example record it and keep scanning for the next good token) and document it. Because lookahead is one token, `IDENT "=" expr ";"` versus `expr ";"` cannot be told apart by peeking once: parse an expression first and decide afterwards whether it was a bare `Ident` followed by `=`.
 
 **R6. Pretty-printer.** `impl Display for Expr<'_>` / `Stmt<'_>` printing a fully parenthesised S-expression, e.g. `1 + 2 * 3` -> `(+ 1 (* 2 3))`, `-x ^ 2` -> `(- (^ x 2))`, `a ^ b ^ c` -> `(^ a (^ b c))`, `f(1, 2)(3)` -> `(call (call f 1 2) 3)`. This is your oracle for precedence tests.
 
@@ -216,7 +216,7 @@ error: expected `;`, found `}`
   |           ^
 ```
 
-Line and column are 1-based; column counts *chars*, not bytes. (Where do you get line start offsets without allocating per-line strings?)
+Line and column are 1-based; column counts *chars*, not bytes. The gutter is as wide as the line number's digits (one space of padding on each side of `|`); the caret line puts `column - 1` spaces before the `^`. (Where do you get line start offsets without allocating per-line strings?)
 
 **R8. Environment-based evaluator (optional but recommended for M6).** `Interp<'src> { vars: HashMap<&'src str, Value<'src>> }` evaluates `let/assign/print/while/if` over ints, floats, bools and strings, and calls to user `fn`s. Keys borrow from the source. What does that imply about how long an `Interp` can live relative to the source text?
 
@@ -225,10 +225,10 @@ Line and column are 1-based; column counts *chars*, not bytes. (Where do you get
 | # | What | Done when | Think first | Checkpoint question |
 |---|---|---|---|---|
 | M1 | `Span`, `Token<'src>`, `Lexer<'src>` cursor with `peek_char`, `advance`, and slicing by offset (no iterator impl yet) | Lexes the sample program to the expected `(kind, text)` list; Lab 2 behaviour reproduced in a unit test with `héllo` | Where is the cursor measured (byte offset or char index)? Which struct field holds what, and what is each field's lifetime? What does `Token<'src>` borrow from? | Why is `Token<'src>: Copy` sound even though it contains a reference? |
-| M2 | `impl<'src> Iterator for Lexer<'src>`, error recovery, numbers, comments | Error tests (R2) pass incl. multi-byte unexpected char; `lex("…").collect::<Result<Vec<_>,_>>()` works | What exactly is `Item`'s type? Should `next` take the cursor path from M1, or a different path? Which method signature in Lab 4 do you need, `&self -> &str` or `-> &'src str`? | Can you hold a `Token` after the `Lexer` is dropped? Why? Show the line that proves it in a test. |
+| M2 | `impl<'src> Iterator for Lexer<'src>`, error recovery, numbers, comments | Error tests (R2) pass incl. multi-byte unexpected char; `Lexer::new("…").collect::<Result<Vec<_>,_>>()` works | What exactly is `Item`'s type? Should `next` take the cursor path from M1, or a different path? Which method signature in Lab 4 do you need, `&self -> &str` or `-> &'src str`? | Can you hold a `Token` after the `Lexer` is dropped? Why? Show the line that proves it in a test. |
 | M3 | `Parser<'src>` skeleton with one-token lookahead, `expect`, `check`, and Pratt `parse_expr(min_bp)` | R6 oracle tests pass for 25+ expression strings; right-assoc `^` and unary-vs-power are correct | Where does the lookahead token live and is it a `Token<'src>` (copied) or a reference to one? What does `peek()` return? Why? | Why does `fn peek(&mut self) -> Option<&Token>` cause borrow trouble that `-> Option<Token<'src>>` avoids? |
 | M4 | Statements, blocks, `fn`, `if`/`while`, error recovery | Sample program parses; 6 error-recovery tests each yield >= 2 errors | What is the recursion structure? How do you ensure the recovery loop always makes progress (no infinite loop on a bad token)? | Prove that `parse_program` terminates on every input. |
-| M5 | The ownership escapes: a `SourceFile` type and `Parsed` result type that *bundle* AST + source; implement index-based `SpanToken` and a `Symbol` interner variant of identifiers | A function `parse_file(path) -> ...` can read a file *and* hand the AST to the caller without a dangling reference; both variants pass the same tests | See Lab 3. For the bundle: who owns what, and can you return `(String, Vec<Stmt<'?>>)`? If not, what do you return instead? | Which escape is zero-allocation, which is zero-lifetime-parameter, and what does each cost you? |
+| M5 | The ownership escapes: a `SourceFile` type and `Parsed` result type that *bundle* AST + source; implement index-based `SpanToken` and a `Symbol` interner variant of identifiers | `parse_file(path) -> ...` can read a file and give the caller everything it needs without a dangling reference (it returns the owning `SourceFile`, or the lifetime-free index/`Symbol` AST plus its source, never a borrowed AST next to the `String` it borrows); both variants pass the same tests | See Lab 3. For the bundle: who owns what, and can you return `(String, Vec<Stmt<'?>>)`? If not, what do you return instead? | Which escape is zero-allocation, which is zero-lifetime-parameter, and what does each cost you? |
 | M6 | Diagnostics (R7), evaluator (R8), remove redundant lifetime annotations, polish | Evaluator runs three example programs; clippy clean | Which signatures can drop explicit lifetimes and which must keep them? | State the elision rule that applies to each of your remaining `impl` methods. |
 
 ## Implementation guidance
@@ -300,7 +300,7 @@ Parse a prefix (atom, unary operator, or parenthesised expr) into `lhs`. Then lo
 
 <details><summary>Hint 4: concept pointer — recovery that always progresses</summary>
 
-Recovery loops must consume at least one token per iteration or they can spin forever on `}` at the top level. Write the invariant as a comment next to the loop: "position strictly increases". Test with input `"} } }"` and `"let let let"`.
+Recovery loops must consume at least one token per iteration or they can spin forever on `}` at the top level. Write the invariant as a comment next to the loop: "position strictly increases". Test with input `"} } }"` and `"let let let"`. (With the skip-to-`;`-or-`}` rule, `"let let let"` and `"((((("` contain neither, so they yield a single error and then reach `Eof`; they test termination, not error counts. For the ">= 2 errors" tests use inputs that contain several `;`.)
 </details>
 
 <details><summary>Hint 5: shape of the solution — the file/AST bundle</summary>
@@ -320,7 +320,7 @@ You cannot return the string and the AST borrowing it together in one struct. Op
 ## Reflection (write in DESIGN.md)
 
 1. Walk through the borrow-checker's reasoning for Lab 4: which two borrows conflict, what each one's region is, and why the fix removes the conflict without `unsafe`.
-2. Why can `Lexer<'src>` implement the standard `Iterator` trait with `Item = Token<'src>` when a "line reader that yields `&str` into its own buffer" cannot (preview of Project 15)? Pinpoint which lifetime in the `Item` type the trait would need to mention.
+2. Why can `Lexer<'src>` implement the standard `Iterator` trait with `Item = Result<Token<'src>, LexError>` when a "line reader that yields `&str` into its own buffer" cannot (preview of Project 15)? Pinpoint which lifetime in the `Item` type the trait would need to mention.
 3. **What would break if you changed `Token<'src>` to own its text as `String`?** Quantify: count allocations for the 1 MB test, and name two API ergonomics that improve and one that worsens.
 4. **How would this look in your first language and why is the Rust version different?** (Substrings that share memory? A GC making "who keeps the source alive" irrelevant? Interned strings by default?) What guarantee does the Rust compiler give you here that the other language leaves as a convention?
 5. Why is the single-`'a` version of your two-lifetime function (decision 2) too restrictive? Describe a caller that needs the second lifetime.

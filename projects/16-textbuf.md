@@ -127,14 +127,14 @@ fn main() {
 }
 ```
 
-**Predict** line 1 of output and where the panic is. **Run it.** `true`, then a panic `RefCell already borrowed`. **Explain:** `RefCell` keeps a runtime counter (many `Ref` *or* one `RefMut`). In `textbuf` you will provoke this on purpose in a test (`#[should_panic]`) and then convert the failing path to `try_borrow_mut`, so you know what "justified `RefCell`" feels like when it goes wrong.
+**Predict** line 1 of output and where the panic is. **Run it.** `true`, then a panic `RefCell already borrowed`. **Explain:** `RefCell` keeps a runtime counter (many `Ref` *or* one `RefMut`). In `textbuf` you will provoke this on purpose in a test (`#[should_panic]`) and then convert the failing path to `try_borrow_mut`. Note that a correct design cannot be made to panic through the public API (edits need `&mut self`, so no `Ref` can be alive across one); write the test as a `#[cfg(test)]` unit test inside the module that owns the cache, holding a `borrow()` and then calling the rebuild path, or as a deliberately naive re-entrant rebuild that reads the cache while holding `borrow_mut()`, so you know what "justified `RefCell`" feels like when it goes wrong.
 
 ## Requirements
 
 ### Common model
 
 * **R1 (offsets).** All positions are **byte offsets** into UTF-8 text. An offset is valid for an *edit* only if `offset <= len` and `text.is_char_boundary(offset)`.
-* **R2 (trait).** Both engines implement one trait (names are yours; this is the shape):
+* **R2 (trait).** Both engines implement one trait (names are yours; this is the shape). `Rope` implements it by swapping in a new root behind `&mut self` (its persistent API is R12, under different names: an inherent `insert(&self, ..)` would silently shadow the trait's `insert(&mut self, ..)` in method-call syntax, so `rope.insert(..)` would never reach the trait):
 
 ```rust
 pub trait TextBuf {
@@ -151,26 +151,26 @@ pub enum EditError { OutOfBounds { at: usize, len: usize }, NotCharBoundary(usiz
 
 * **R3 (errors).** A failed edit must leave the buffer **unchanged** (test this: snapshot, fail, compare).
 * **R4 (cursor).** `Cursor { offset: usize, goal_col: usize }` is a plain `Copy` value owned by the *editor*, not borrowed from the buffer. Movement: `left/right` (by `char`), `up/down` (by line, keeping `goal_col` measured in chars, clamped to line end), `home/end`, `word_left/word_right` (word = run of alphanumerics).
-* **R5 (lines).** A line ends at `\n`. `\r\n` counts as one terminator and `\r` stays out of `line_range`. Decide and document what `\r` alone means.
+* **R5 (lines).** A line ends at `\n`. `\r\n` counts as one terminator and `\r` stays out of `line_range`. Decide and document what `\r` alone means. When testing against the `str::lines()` oracle remember that it never yields a trailing empty line: your `line_count` equals `s.lines().count()` plus one when `s` is empty or ends with `\n`. (In the rope a `\r\n` pair can straddle a leaf boundary, so `line_range` needs a way to read the byte before a newline without assuming it is in the same leaf.)
 
 ### v1 — `GapBuffer`
 
 * **R6.** Storage is one `Vec<u8>` with a gap `[gap_start, gap_end)`. Invariants: `gap_start <= gap_end <= buf.len()`; bytes outside the gap are valid UTF-8 *when concatenated*.
 * **R7.** `insert` moves the gap to `at` (shifting bytes with `copy_within`), grows the buffer only when the gap is too small (grow by at least doubling the gap, never one byte at a time), then writes.
 * **R8.** `slice(range) -> Result<Cow<'_, str>, EditError>` (borrowed if the range lies entirely on one side of the gap, owned otherwise). Justify `Cow` versus "always `String`" in DESIGN.md.
-* **R9.** In release mode: typing 1,000,000 chars at the end must finish in well under 1 s and perform O(1) amortised bytes moved per insert (assert via a counter on bytes moved); then 10,000 inserts at random offsets into the resulting 1 MB buffer must finish in under 1 s. (Predict first: each random insert moves the gap by about a third of the buffer on average, so what total byte count does that imply? Why would 1,000,000 random inserts be hopeless for a gap buffer, and what does that say about when a rope wins?)
+* **R9.** In release mode (gate it with `#[ignore]` or `cfg!(miri)`/`--release` so plain `cargo test` and Miri stay fast; Miri is ~1000x slower): typing 1,000,000 chars at the end must finish in well under 1 s and perform O(1) amortised bytes moved per insert (assert via a counter on bytes moved); then 10,000 inserts at random offsets into the resulting 1 MB buffer must finish in under 1 s. (Predict first: each random insert moves the gap by about a third of the buffer on average, so what total byte count does that imply? Why would 1,000,000 random inserts be hopeless for a gap buffer, and what does that say about when a rope wins?)
 
 ### v2 — `Rope`
 
-* **R10.** `enum Node { Leaf(String), Branch { left: Rc<Node>, right: Rc<Node>, bytes: usize, newlines: usize, height: u8 } }`. Leaves hold 256–1024 bytes (tunable constants) except a lone small leaf. `bytes` is the left+right total (document your choice vs "left-only weight").
+* **R10.** `enum Node { Leaf(String), Branch { left: Rc<Node>, right: Rc<Node>, bytes: usize, newlines: usize, height: u8 } }`. Leaves hold at most 1024 bytes and are built at roughly 256–1024 (tunable constants). Splits and deletes will leave some smaller leaves, so keeping a strict 256-byte minimum is not required; merge two adjacent leaves on `concat` when their combined size fits, so a long editing session does not fragment into tiny leaves. `bytes` is the left+right total (document your choice vs "left-only weight").
 * **R11.** `split(&self, at) -> (Rope, Rope)`, `concat(a, b) -> Rope`, from which `insert` and `delete` are derived. Height difference between siblings never exceeds 1 (rebuild or rotate; justify the choice).
-* **R12.** Edits are **persistent**: `fn insert(&self, at, text) -> Result<Rope, EditError>` returns a new `Rope`; the old one is still valid and unchanged. `Rope: Clone` must be O(1).
-* **R13.** After inserting 1 char into a 1 MB rope, the new and old versions share all but O(log n) nodes. Provide `Rope::shared_nodes(&self, other: &Rope) -> usize` (counts nodes reachable from both via `Rc::ptr_eq`) and assert it in a test.
+* **R12.** Edits are **persistent**: `fn with_insert(&self, at, text) -> Result<Rope, EditError>` (and `with_delete(&self, range)`) return a new `Rope`; the old one is still valid and unchanged. (Do not name these `insert`/`delete`: see R2.) `Rope: Clone` must be O(1). A neat way to get path copying is an in-place `fn insert_mut(&mut self, ..)` that calls `Rc::make_mut` down the path, with `with_insert` = clone the rope, then `insert_mut` on the clone.
+* **R13.** After inserting 1 char into a 1 MB rope, the new and old versions share all but O(log n) nodes. Provide `Rope::shared_nodes(&self, other: &Rope) -> usize` (counts nodes reachable from both via `Rc::ptr_eq`) and assert it in a test. Tests in `tests/` can only see your public API, so also expose small inspection helpers (e.g. `Rope::root_strong_count()` and a way to enumerate node pointers/sizes for R16); keep them documented as test/diagnostic aids.
 * **R14.** `line_count`/`line_range` in O(log n) using the cached `newlines` counts.
 
 ### History
 
-* **R15 (v1, command pattern).** `enum Command { Insert { at, text: String }, Delete { at, removed: String } }` with `fn inverse(&self) -> Command`. `History` has `do_(cmd)`, `undo()`, `redo()`; a new edit after an undo clears the redo stack. Consecutive single-char inserts at adjacent offsets merge into one undo step.
+* **R15 (v1, command pattern; call it `CmdHistory` if `History<S>` below is the R16 type).** `enum Command { Insert { at, text: String }, Delete { at, removed: String } }` with `fn inverse(&self) -> Command`. `History` has `do_(cmd)`, `undo()`, `redo()`; a new edit after an undo clears the redo stack. Consecutive single-char inserts at adjacent offsets merge into one undo step. Give `History` a way to switch merging off: the R16 snapshot history never merges, so the differential fuzz (which undoes in all engines in lock-step) must run with merging disabled, or the engines will legitimately disagree after an undo.
 * **R16 (v2, snapshot history).** `History<Rope>` stores *roots*, not commands. Undo is "swap to the previous root". Keeping all 10,000 versions of a 1 MB document after 10,000 single-char edits must cost well under 5% of what 10,000 full copies would (derive the expected per-edit cost from leaf size and tree height first, and write it down); test by counting unique nodes with `Rc::as_ptr` in a `HashSet` and summing their sizes.
 
 ### Example session (a tiny line editor binary, `textbuf-demo`)
@@ -197,7 +197,7 @@ error: offset 2 is not a char boundary
 | M3 | Line index (hand-built), cursor movement, lazy cache | R4/R5 tests pass; the `RefCell` panic test exists and is `should_panic` |
 | M4 | Command-pattern undo/redo with merge | Undo×N then redo×N restores every intermediate state |
 | M5 | `Rope` read side: build from `&str`, `to_string`, `split`, `concat`, balance | Property: `concat(split(r, k)) == r` for every `k` on char boundaries |
-| M6 | Persistent `insert`/`delete`, structural sharing, snapshot history | R13 and R16 tests pass; Miri clean (no `unsafe`, but run it anyway) |
+| M6 | Persistent `with_insert`/`with_delete`, structural sharing, snapshot history | R13 and R16 tests pass; Miri clean (no `unsafe`, but run it anyway) |
 | M7 | Write-up: bench gap vs rope vs `String`, `DESIGN.md` reflection | Table of timings for append / middle insert / random insert at 1 KB, 1 MB, 50 MB |
 
 **Think first / Checkpoint (answer in `DESIGN.md` — three sentences minimum each):**
@@ -234,7 +234,7 @@ tests/differential.rs  tests/sharing.rs
 
 1. **Gap buffer element type:** `Vec<u8>` (compact, you validate UTF-8 yourself) vs `Vec<char>` (4 bytes each, boundaries free, but offsets stop being byte offsets and `to_string` allocates per char). Pick one, say what R1 costs you.
 2. **Where the gap goes after a delete:** leave it at the deletion point (cheap, lazy) or normalise? Which makes the *next* edit cheaper under typical typing?
-3. **`left()`/`right()` as two `&str`:** which `unsafe`-free API produces a `&str` from `&[u8]` and what does it cost? (Hint: it is a validation scan. Can you avoid scanning on every call by *not* storing bytes?)
+3. **`left()`/`right()` as two `&str`:** which `unsafe`-free API produces a `&str` from `&[u8]` and what does it cost? (Hint: `std::str::from_utf8`, a validation scan that returns a `Result`; with the no-`unwrap` rule you must decide what an `Err` that your invariants make unreachable should turn into. Can you avoid scanning on every call by *not* storing bytes?)
 4. **Rope balance:** rebuild-on-concat-when-unbalanced, AVL-style rotations, or "balance when height exceeds 2·log2(leaves)". Which has the least code to get right? Which preserves sharing best?
 5. **Leaf split policy:** splitting at an arbitrary byte inside a leaf must respect char boundaries. Do you split first and fix up, or find the boundary first?
 6. **Weight convention:** store `bytes` of the left subtree only (classic) or the total (simpler `len`)? What does each force you to recompute on `concat`?
@@ -282,10 +282,10 @@ For v1, a `Vec<usize>` of line-start offsets invalidated by any edit is enough. 
 * `cargo test` green; `cargo clippy --all-targets -- -D warnings` clean; `cargo fmt --check` clean.
 * **Differential fuzz:** 100k random operations (insert/delete/undo/redo; ASCII and a pool including `é`, `日`, `🦀`, `\r\n`) applied to a `String` oracle, `GapBuffer`, and `Rope`; all `to_string()` equal after every step. Seeded, reproducible: print the seed on failure.
 * Edge cases each have a named test: empty buffer; insert at 0 / at `len`; delete empty range; delete whole text; `at = len + 1`; mid-character offset; text ending with `\n`; `\r\n`; 1-byte, 2-, 3-, 4-byte characters at leaf boundaries.
-* `Rope::clone` test: `Rc::strong_count(&root)` rises by exactly 1.
+* `Rope::clone` test: the root's `Rc::strong_count` (via your public diagnostic accessor) rises by exactly 1.
 * `shared_nodes` test: after one-char insert into a rope with ≥ 1,000 leaves, `shared_nodes >= old_total_nodes - 4 * height` (`old_total_nodes` counts the nodes of the *old* rope; explain where the slack of `4 * height` comes from).
-* No `unwrap`/`expect`/`panic!`/slice-index in `src/` (grep in CI script; `RefCell` panic test lives in `tests/`).
-* `cargo +nightly miri test` passes if you have Miri (no `unsafe`, so failures mean a logic bug in a test helper).
+* No `unwrap`/`expect`/`panic!`/slice-index in `src/` (grep in CI script; the deliberate `RefCell` panic test lives in a `#[cfg(test)]` module, which is exempt from this grep).
+* `cargo +nightly miri test` passes if you have Miri (no `unsafe`, so failures mean a logic bug in a test helper). Miri is very slow: shrink the fuzz (a few thousand ops), the 1 MB rope and the R9 timing tests under `cfg!(miri)` or skip them with `#[cfg_attr(miri, ignore)]`; the 100k-op fuzz does not finish in reasonable time under Miri.
 * Release build: M1/R9 timing target met; document your numbers and machine.
 
 ## Reflection

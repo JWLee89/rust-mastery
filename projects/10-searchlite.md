@@ -66,7 +66,7 @@ fn main() {
 ```
 
 **Predict** the code and the missing trait. **Fix it** three ways and run each on `vec![0.5, NAN, 2.0, -0.0, 0.0, 1.25]`: (a) `sort_by(|a, b| b.total_cmp(a))`;
-(b) `sort_by(|a, b| b.partial_cmp(a).unwrap_or(Ordering::Equal))`; (c) a wrapper type with `Ord`. Print `1.0.partial_cmp(&f64::NAN)`, `0.0.partial_cmp(&-0.0)`, and `(-0.0f64).total_cmp(&0.0)`.
+(b) `sort_by(|a, b| b.partial_cmp(a).unwrap_or(Ordering::Equal))`; (c) a wrapper type with `Ord`. Print `1.0f64.partial_cmp(&f64::NAN)`, `0.0f64.partial_cmp(&-0.0)`, and `(-0.0f64).total_cmp(&0.0)`.
 **Predict** where `NaN` lands for descending `total_cmp`, and what (b) does with `NaN` (is `unwrap_or(Equal)` even a *consistent* ordering? what can `sort_by` do when it is not?). Read the `slice::sort_by` docs for what a non-total order may cause (panic, unspecified order, but never UB).
 
 ### Lab 2 — a recursive type needs an address (before M3)
@@ -191,12 +191,12 @@ Then compute `size_of::<Posting>()` for `struct Posting { doc: u32, positions: V
 ### Text analysis
 
 **R1.** `Tokens<'a>: Iterator<Item = Token<'a>>` splits on any char that is not `char::is_alphanumeric`. `Token { raw: &'a str, term: Cow<'a, str>, pos: u32 }` where `raw` is the original slice, `term` its lowercase form (borrowed when already lowercase), and `pos` the 0-based index of the *word* (not byte).
-**R2.** An `Analyzer` holds an ordered pipeline of filters (closures) applied to each token's term: `Fn(Cow<str>) -> Option<Cow<str>>`, where `None` drops the token. `Analyzer::standard()` = lowercase, drop terms shorter than 2 chars, drop stopwords from a built-in sorted list of at least 30 English words (looked up with `binary_search`). Callers can append their own filter closure.
+**R2.** An `Analyzer` holds an ordered pipeline of filters (closures) applied to each token's term: `Fn(Cow<str>) -> Option<Cow<str>>`, where `None` drops the token. `Analyzer::standard()` = lowercase, drop terms shorter than 2 *chars* (`chars().count()`, not bytes), drop stopwords from a built-in sorted list of at least 30 English words (looked up with `binary_search`). Callers can append their own filter closure.
 **R3.** **Positions are assigned before filtering**: a dropped stopword still consumes a position, so `"state of the art"` indexes `state` at 0 and `art` at 3. (Why? See phrase queries.)
 
 ### Index
 
-**R4.** `Index { docs: Vec<DocMeta>, terms: BTreeMap<String, Vec<Posting>> }`, `DocMeta { name: String, len: u32 }` (`len` = number of indexed terms after filtering), `Posting { doc: DocId, positions: Vec<u32> }`, `DocId(u32)`.
+**R4.** `#[derive(Debug, Clone, PartialEq, Eq)] Index { docs: Vec<DocMeta>, terms: BTreeMap<String, Vec<Posting>> }`, `DocMeta { name: String, len: u32 }` (`len` = number of indexed terms after filtering), `Posting { doc: DocId, positions: Vec<u32> }`, `DocId(u32)`.
 **R5.** `add_document(&mut self, analyzer: &Analyzer, name: &str, text: &str) -> DocId`. Posting lists are always sorted by `DocId` with at most one posting per doc and sorted positions. Adding 100 000 documents must not be quadratic.
 **R6.** `postings(term) -> Option<&[Posting]>`; `terms_with_prefix(prefix) -> impl Iterator<Item = (&str, &[Posting])>` in term order; `doc(id)`; `doc_count()`; `term_count()`; `df(term)`.
 
@@ -213,13 +213,13 @@ atom   := "(" or ")" | "\"" words "\"" | WORD "*" | WORD
 ```
 
 Precedence: `NOT` > `AND` > `OR`. Examples: `rust async` = `rust AND async`; `rust OR go NOT unsafe` = `rust OR (go AND NOT unsafe)`; `"state of the art"`; `conc*`.
-**R8.** `Query { Term(String), Prefix(String), Phrase(Vec<(u32, String)>), And(Vec<Query>), Or(Vec<Query>), Not(Box<Query>) }` where `Phrase` stores each word with its *relative position offset* (so dropped stopwords keep their gap). `parse_query(src, &Analyzer) -> Result<Query, QueryError>` runs the same analyzer on query terms. A term that analyzes to nothing (a stopword) is dropped; if the whole query is empty after analysis the error is `QueryError::NothingToSearch`.
+**R8.** `Query { Term(String), Prefix(String), Phrase(Vec<(u32, String)>), And(Vec<Query>), Or(Vec<Query>), Not(Box<Query>) }` where `Phrase` stores each word with its *relative position offset* (so dropped stopwords keep their gap). `parse_query(src, &Analyzer) -> Result<Query, QueryError>` runs the same analyzer on query terms. A term that analyzes to nothing (a stopword) is dropped (so `rust NOT the` is just `rust`); if the whole query is empty after analysis the error is `QueryError::NothingToSearch`. `EmptyQuery` is for a source with no tokens at all (`""`, whitespace). Decide and document the cases the grammar leaves open: empty parentheses `( )`, an empty phrase `""`, a `WORD` that analyzes to several terms (`rust-lang`: AND them, or treat as a phrase?). For `WORD*` run only the *lowercasing* step on the prefix, not the length/stopword filters (otherwise `th*` vanishes as a stopword and `c*` as too short). The first `Phrase` offset is always 0: offsets are relative to the first *kept* word (`"the state of the art"` gives `[(0,"state"),(3,"art")]`). Operators are only the exact upper-case words; note that lower-case `and`/`or`/`not` are stopwords.
 `QueryError` variants carry a byte offset: `UnbalancedParen`, `UnterminatedPhrase`, `DanglingOperator`, `EmptyQuery`, `NothingToSearch`. It implements `Display` and `Error`.
-**R9.** Evaluation yields a **sorted, duplicate-free stream of `DocId`s**. `And`/`Or` are *lazy adapters over `Peekable` iterators* (written by you, generic over the inner iterator types). `Not(q)` is the complement within all documents. A phrase matches doc `d` iff there is a position `p` with each word `w_i` occurring at `p + offset_i`.
+**R9.** Evaluation yields a **sorted, duplicate-free stream of `DocId`s**. `And`/`Or` are *lazy adapters over `Peekable` iterators* (written by you, generic over the inner iterator types). `Not(q)` is the complement within all documents (a lazy difference of `0..doc_count()` and the inner stream). A phrase matches doc `d` iff there is a position `p` with each word `w_i` occurring at `p + offset_i`.
 
 ### Ranking
 
-**R10.** Score for a document that matches a query, summed over the *positive* leaf terms `t` (`Term`, each expanded term of a `Prefix`, and each `Phrase` as one pseudo-term whose frequency is its number of matches and whose `df` is the number of docs it matches):
+**R10.** Score for a document that matches a query, summed over the *positive* leaf terms `t` that actually occur in `d` (a doc matched through `OR` contributes nothing for a term with `freq = 0`; never compute `ln(0)`) (`Term`, each expanded term of a `Prefix`, and each `Phrase` as one pseudo-term whose frequency is its number of matches and whose `df` is the number of docs it matches):
 
 ```text
 tf(t, d)  = 1 + ln(freq(t, d))
@@ -227,8 +227,8 @@ idf(t)    = ln((N + 1) / (df(t) + 1)) + 1
 score(d)  = sum_t  tf(t, d) * idf(t)  /  sqrt(len(d))
 ```
 
-with `N = doc_count()` and `len(d) = DocMeta.len` (docs with `len == 0` are skipped, as they can only match `NOT` queries and score 0). Terms under `Not` contribute nothing. `search(&self, q: &Query, k: usize) -> Vec<Hit>` returns at most `k` hits, descending by score, ties by ascending `DocId`. `Hit { doc: DocId, score: f64 }`.
-**R11.** Top-k selection uses a bounded `BinaryHeap` (O(n log k)), not a full sort. A second, plug-in entry point `search_with(&self, q, k, scorer: impl Fn(&ScoreInput) -> f64)` lets the caller supply their own formula (`ScoreInput { tf: u32, df: u32, n: u32, doc_len: u32 }`), used by your own tests to implement plain `tf` counting.
+with `N = doc_count()` and `len(d) = DocMeta.len` (docs with `len == 0` are skipped, as they can only match `NOT` queries and score 0). Terms under `Not` contribute nothing, so a pure-`NOT` query returns every non-empty matching doc with score `0.0`, ordered by ascending `DocId`. `search(&self, q: &Query, k: usize) -> Vec<Hit>` returns at most `k` hits, descending by score, ties by ascending `DocId`. `Hit { doc: DocId, score: f64 }`.
+**R11.** Top-k selection uses a bounded `BinaryHeap` (O(n log k)), not a full sort. A second, plug-in entry point `search_with(&self, q, k, scorer: impl Fn(&ScoreInput) -> f64)` lets the caller supply their own formula, called once per (leaf term, doc) and summed like R10 (`ScoreInput { tf: u32, df: u32, n: u32, doc_len: u32 }`), used by your own tests to implement plain `tf` counting.
 
 ### Persistence
 
@@ -253,6 +253,8 @@ FNV-1a-64: `h = 0xcbf29ce484222325; for each byte b { h ^= b; h = h.wrapping_mul
 ### CLI
 
 **R16.** `searchlite index OUT.idx PATH...` (files, or directories searched recursively for `.txt`/`.md`; each file is one document named by its path); `searchlite search IDX "query" [-n 10]` prints `score  name`; `searchlite stats IDX`; `searchlite terms IDX PREFIX`. Errors go to stderr, exit codes `0` ok / `1` no hits or bad query / `2` I/O or corrupt index.
+
+(Illustrative only: no `corpus/` ships with this spec, and the numbers are made up. With chapter-length documents `len(d)` is in the hundreds or thousands, so real scores are far below 1; `score = Σ tf·idf / sqrt(len)` only reaches 4 for tiny documents.)
 
 ```text
 $ searchlite index books.idx corpus/ && searchlite search books.idx 'ownership "borrow checker" NOT unsafe' -n 3
@@ -324,6 +326,7 @@ impl Analyzer {
     pub fn analyze<'a>(&'a self, text: &'a str) -> impl Iterator<Item = Token<'a>> { std::iter::empty() }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Index { docs: Vec<DocMeta>, terms: BTreeMap<String, Vec<Posting>> }
 impl Index {
     pub fn add_document(&mut self, a: &Analyzer, name: &str, text: &str) -> DocId { todo!() }
@@ -397,7 +400,7 @@ For `And`, loop: peek both heads; if either side is exhausted, you are done; com
 
 <details><summary>Hint 4: building the tree evaluator with `dyn`</summary>
 
-`fn eval<'a>(&'a self, q: &'a Query) -> Box<dyn Iterator<Item = DocId> + 'a>`. Folding `And(children)` is `children.iter().map(|c| self.eval(c)).reduce(|a, b| Box::new(And::new(a, b)))`. What bound makes `And<Box<dyn Iterator>, Box<dyn Iterator>>` itself an `Iterator`? (Look at the `impl<I: Iterator + ?Sized> Iterator for Box<I>` in std.) Does `q` need the `'a` too? Try without and read the error.
+`fn eval<'a>(&'a self, q: &'a Query) -> Box<dyn Iterator<Item = DocId> + 'a>`. `And(children)` is a *fold* of the children's boxed streams into one (look at `Iterator::reduce`; each step must coerce to the same boxed type, so you may need an explicit `as Box<dyn ...>` somewhere). What bound makes `And<Box<dyn Iterator>, Box<dyn Iterator>>` itself an `Iterator`? (Look at the `impl<I: Iterator + ?Sized> Iterator for Box<I>` in std.) Does `q` need the `'a` too? Try without and read the error.
 </details>
 
 <details><summary>Hint 5: phrase check without nested loops</summary>
@@ -420,8 +423,8 @@ Write `fn read_u32(r: &mut impl Read) -> Result<u32, IndexError>`, `fn read_byte
 * `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` clean; doc tests for `Tokens`, `parse_query`, and `Index::search`.
 * **Oracle test:** a brute-force evaluator (re-tokenizes every document into a `Vec<String>` and checks the boolean/phrase/prefix semantics directly) agrees with the index on 500+ LCG-generated (corpus, query) pairs; corpora drawn from a 20-word vocabulary so queries hit.
 * **Exact scoring tests** against hand-computed values (tolerance 1e-9), including a phrase, a prefix with two expansions, and a `NOT` that contributes nothing. Every score is finite; ties are ordered by ascending `DocId`; `search(q, k)` equals the first `k` of `search(q, usize::MAX)`.
-* **Parser tests:** every `QueryError` with correct byte offsets; precedence cases from R7; stopword-only query; nested parentheses 1000 deep either parse or return an error **without overflowing the stack** (decide, document, and test; this is where recursion depth is a design decision).
-* **Persistence:** `read_from(write_to(index)) == index` on 100 LCG indexes; two writes of the same index produce identical bytes; truncating a valid file at *every* length returns an `Err` (never panics); flipping every single bit of a 300-byte file returns an `Err` (checksum or validation); a header claiming `u32::MAX` terms in a 40-byte file returns `Err` quickly with no large allocation (assert with a counting allocator or a deadline); checksum test vector `abc` from R12.
+* **Parser tests:** every `QueryError` with correct byte offsets; precedence cases from R7; stopword-only query; nested parentheses 1000 deep either parse or return an error **without overflowing the stack** (decide, document, and test; this is where recursion depth is a design decision). Warning: a plain recursive-descent parser with `Result<Option<Query>, _>` frames overflowed the 2 MiB stack of a *debug-build test thread* somewhere between 400 and 700 levels in the reference spike, and dropping, evaluating or `Debug`-printing a 1000-deep `Box` tree recurses too. Add an explicit depth counter and return an error past a limit you choose.
+* **Persistence:** `read_from(write_to(index)) == index` on 100 LCG indexes; two writes of the same index produce identical bytes; truncating a valid file at *every* length returns an `Err` (never panics); flipping every single bit of a valid file of a few hundred bytes returns an `Err` (checksum or validation); a header claiming `u32::MAX` terms in a 40-byte file returns `Err` quickly with no large allocation (assert with a counting allocator or a deadline); checksum test vector `abc` from R12.
 * **Wrapper tests:** `HashingWriter` over a writer that accepts at most 3 bytes per call produces the same hash as hashing the whole buffer at once.
 * **Performance** (release; record numbers in DESIGN.md): index 50 000 synthetic documents of 200 tokens, then run 1000 mixed queries; report build time, size on disk, load time with and without `BufReader` (the difference is the lesson), and median/p99 query latency. Show one measurement that backs your Decision 1 and one that backs Decision 5.
 * `grep -rnE 'unwrap\(|expect\(|panic!' src/` prints nothing outside `// invariant:` lines; no `partial_cmp(..).unwrap()` anywhere.
