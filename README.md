@@ -113,6 +113,13 @@ Beyond each module's own `project.md`, [projects/](projects/README.md) holds 33 
 to teach: predict-then-run labs, design questions before each milestone, escalating hints, and reflection
 questions. Build as many as you can.
 
+### Design reference
+
+[design/](design/README.md) has 23 documents on idiomatic Rust design and design patterns (builder,
+typestate, RAII, strategy, state, command, observer, iterator, visitor, decorator, extension traits,
+composite, facade, concurrency and async patterns, an anti-pattern catalogue, and a decision guide).
+Read them after building a project, then refactor your own code with their exercises.
+
 ### The `kata/` crate
 
 `kata/` is your workspace member for drills. Empty `kata/src/lib.rs`, start a timer, write the drill and

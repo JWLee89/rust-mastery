@@ -210,6 +210,11 @@ if os.path.exists(os.path.join(root, "projects", "README.md")):
     for f in sorted(glob.glob(os.path.join(root, "projects", "[0-9][0-9]-*.md"))):
         rel = "projects/" + os.path.basename(f)
         parts.append((rel, "project-" + os.path.basename(f)[:2], "mod-sub"))
+# design reference: index as a top-level chapter, each document one level below it
+if os.path.exists(os.path.join(root, "design", "README.md")):
+    parts.append(("design/README.md", "design", "top"))
+    for f in sorted(glob.glob(os.path.join(root, "design", "[0-9][0-9]-*.md"))):
+        parts.append(("design/" + os.path.basename(f), "design-" + os.path.basename(f)[:2], "mod-sub"))
 parts += [("CHEATSHEET.md", "cheatsheet", "top"), ("PROGRESS.md", "progress", "top")]
 key_of = {p: k for p, k, _ in parts}
 

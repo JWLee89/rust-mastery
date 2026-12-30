@@ -4,6 +4,8 @@ Each module has its own `project.md`. This folder adds **33 more std-only projec
 building at every stage of the curriculum. They are written to make you *derive* Rust's rules rather than
 pattern-match from another language.
 
+After a project, read the matching documents in [design/](../design/README.md) to compare your solution with idiomatic designs and patterns.
+
 ## How a project file works
 
 Every project uses the same sections:
