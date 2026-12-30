@@ -1122,3 +1122,45 @@ Copy this block for each weekly review day.
 - What would I tell myself on day 1?
 - Which modules need a second pass, and which drills stay in my evergreen rotation forever?
 - What will I build next?
+
+---
+
+## Extra projects
+
+See [projects/](projects/README.md). Log one row per project; the *design question* column is the one thing you got wrong or changed your mind about.
+
+| # | Project | Started | Finished | Biggest design question / mistake |
+|---|---|---|---|---|
+| 01 | [`bitforge`](projects/01-bitforge.md) | | | |
+| 02 | [`minivm`](projects/02-minivm.md) | | | |
+| 03 | [`jsonlite`](projects/03-jsonlite.md) | | | |
+| 04 | [`sudoku-lab`](projects/04-sudoku-lab.md) | | | |
+| 05 | [`exprkit`](projects/05-exprkit.md) | | | |
+| 06 | [`tomlite`](projects/06-tomlite.md) | | | |
+| 07 | [`graphlab`](projects/07-graphlab.md) | | | |
+| 08 | [`mdlite`](projects/08-mdlite.md) | | | |
+| 09 | [`diffy`](projects/09-diffy.md) | | | |
+| 10 | [`searchlite`](projects/10-searchlite.md) | | | |
+| 11 | [`ecs-lite`](projects/11-ecs-lite.md) | | | |
+| 12 | [`linalg`](projects/12-linalg.md) | | | |
+| 13 | [`lexkit`](projects/13-lexkit.md) | | | |
+| 14 | [`plugin-bus`](projects/14-plugin-bus.md) | | | |
+| 15 | [`csvstream`](projects/15-csvstream.md) | | | |
+| 16 | [`textbuf`](projects/16-textbuf.md) | | | |
+| 17 | [`domtree`](projects/17-domtree.md) | | | |
+| 18 | [`avlmap`](projects/18-avlmap.md) | | | |
+| 19 | [`chatd`](projects/19-chatd.md) | | | |
+| 20 | [`lockfree`](projects/20-lockfree.md) | | | |
+| 21 | [`mapreduce`](projects/21-mapreduce.md) | | | |
+| 22 | [`asynclib`](projects/22-asynclib.md) | | | |
+| 23 | [`slabby`](projects/23-slabby.md) | | | |
+| 24 | [`ilist`](projects/24-ilist.md) | | | |
+| 25 | [`macrolab`](projects/25-macrolab.md) | | | |
+| 26 | [`unitsafe`](projects/26-unitsafe.md) | | | |
+| 27 | [`ffi-bridge`](projects/27-ffi-bridge.md) | | | |
+| 28 | [`rex`](projects/28-rex.md) | | | |
+| 29 | [`lsmlite`](projects/29-lsmlite.md) | | | |
+| 30 | [`gitlet`](projects/30-gitlet.md) | | | |
+| 31 | [`raytrace`](projects/31-raytrace.md) | | | |
+| 32 | [`dnsq`](projects/32-dnsq.md) | | | |
+| 33 | [`sshell`](projects/33-sshell.md) | | | |
