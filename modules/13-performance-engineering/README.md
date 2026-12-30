@@ -15,8 +15,8 @@ cost 3-300x. Elite engineers don't guess about this. They **measure**, they know
 operation costs on real hardware, and they shape data so the CPU can do its best work. This module
 gives you that loop (benchmark → profile → read the assembly → change one thing → re-measure) and
 the main levers it uses: allocation, data layout, branches, bounds checks, SIMD, hashing, dispatch,
-parallelism, and I/O. Everything is tied back to the place you will use it first: Advent of Code
-solutions that run in microseconds instead of seconds. When you build systems from scratch later
+parallelism, and I/O. Everything is tied back to the place you will use it first: parsing, grid, and
+simulation code that runs in microseconds instead of seconds. When you build systems from scratch later
 (Module 15), this is the module that makes them fast on the first attempt rather than the fifth.
 
 All numbers in this README were measured on the author's machine (Apple M2 Pro, 10 cores, macOS,
@@ -752,13 +752,13 @@ The fastest code is code that doesn't run. Three time scales:
   at compile time; `const fn` can't use `for`, so it uses `while`). `include_bytes!` embeds data.
 - **Startup**: prefix sums make every range-sum query O(1); sort once so later searches are
   binary; build an index (`HashMap` from name to id) once and use ids afterwards.
-- **Runtime memoization**: cache results of pure functions keyed by their arguments. AoC 2024
-  day 11 (stones) has ~6.6 x 10^13 stones after 75 blinks of the example, but only a few thousand
+- **Runtime memoization**: cache results of pure functions keyed by their arguments. A "stones" puzzle
+  (each stone splits or transforms every blink) has ~6.6 x 10^13 stones after 75 blinks of the example, but only a few thousand
   distinct `(stone, blinks_left)` states. Memoized, it takes 0.3 ms.
 
-### 3.13 The Advent of Code performance checklist
+### 3.13 The performance checklist
 
-When a solution is slow, walk this list in order:
+When a program is slow, walk this list in order:
 
 1. Is the algorithm right? (State explosion → memoize or count multiplicities; repeated scans
    → index or sort once; BFS on a grid → flat `Vec<bool>` visited, `VecDeque` queue.)

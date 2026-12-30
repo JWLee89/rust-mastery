@@ -2,11 +2,11 @@
 //!
 //! **Difficulty:** ★★★
 //!
-//! **Goal:** Advent of Code inputs are mostly numbers in ASCII. `str::parse` is fine, but the
+//! **Goal:** Real-world text inputs (logs, puzzle data, CSVs) are mostly numbers in ASCII. `str::parse` is fine, but the
 //! typical pipeline around it (`lines()` → `split` → `trim` → `to_string` → `parse` → `collect`)
 //! does UTF-8 work and often allocates per line. Write a byte-level integer parser with
 //! `checked_*` overflow handling, then a zero-allocation iterator that pulls every (signed)
-//! integer out of arbitrary text — the most reused helper in any AoC repo.
+//! integer out of arbitrary text — a helper you will reuse constantly.
 //!
 //! **Concepts:** working on `&[u8]`, `b'0'..=b'9'`, `u8::is_ascii_digit`, `checked_mul` /
 //! `checked_add`, accumulating negatives to reach `i64::MIN`, writing an `Iterator` that borrows

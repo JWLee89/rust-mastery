@@ -41,10 +41,7 @@ Your single source of truth: what you've done, what's due, what keeps biting you
 - [ ] Phase 4 (end of week 22): self-review of the M14 project against M14 §9.1 in 15 minutes
 - [ ] Phase 5 (end of week 26): capstones 1 and 4 done, retrospective written
 
-### Advent of Code track
-
-| Date | Year/Day | Module skill practiced | Time | Idiom learned / kata extracted |
-|---|---|---|---|---|
+---|---|---|---|---|
 | | | | | |
 
 ---

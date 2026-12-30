@@ -356,3 +356,10 @@ Core texts first. All are well-known, freely available or widely published resou
 Also useful (optional): **Crafting Interpreters** (Robert Nystrom) for capstone 4, **The Little Book of
 Rust Macros** for module 12, the **Rust Reference** and **std source** (`rustup component add rust-src`)
 whenever a lesson cites `library/...` paths.
+
+---
+
+## Extra projects
+
+For more building time, pick from [projects/](projects/README.md): 33 additional projects indexed by module.
+Use them in place of or after a module's own project, or on the weekend block.

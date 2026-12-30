@@ -16,7 +16,7 @@ Rules (same as every module):
 ## Repetition schedule
 
 Each drill is repeated on day 1 (when introduced), day 3, day 7 and day 14 of its own timeline,
-then monthly. Drills marked ★ are the ones you will type most often in Advent of Code: keep those
+then monthly. Drills marked ★ are the ones you will type most often in everyday Rust: keep those
 in a weekly rotation afterwards.
 
 | Drill | Topic                                  | Target  | Introduced (module day) | Repeat on   |

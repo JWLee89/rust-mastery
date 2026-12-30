@@ -1,8 +1,8 @@
-//! # ex18 — The Advent of Code grid, done fast: one flat `Vec<u8>`
+//! # ex18 — The 2-D grid, done fast: one flat `Vec<u8>`
 //!
 //! **Difficulty:** ★★★★
 //!
-//! **Goal:** half of all AoC puzzles are 2-D grids. The common first version,
+//! **Goal:** 2-D grids are everywhere (maps, images, boards, puzzles). The common first version,
 //! `Vec<Vec<char>>`, costs one heap allocation per row, 4 bytes per cell (a `char` for an ASCII
 //! byte), a double indirection per access, and `HashSet<(usize, usize)>` for "visited". Build a
 //! grid that is one contiguous `Vec<u8>` (1 byte per cell, row-major), parsed straight from the

@@ -27,8 +27,8 @@ rust-mastery/
 
 ## Who this is for
 
-- You have written some code in another language, and you have touched Rust: maybe you are doing
-  Advent of Code in it, maybe you finished part of The Book.
+- You have written some code in another language, and you have touched Rust: maybe you solved some
+  Exercism or Rustlings exercises, maybe you finished part of The Book.
 - You want **real fluency**, not familiarity. You want to type `impl<T: Ord> FromIterator<T> for ...`
   without looking it up, to know what `Pin` is for, to write a thread pool, an async executor, an
   LRU cache, or a `Vec` from scratch, and to explain *why* each line is there.
@@ -105,6 +105,13 @@ depending on the module.
   memory. Mark the exercise in [PROGRESS.md](PROGRESS.md) with a `peeked` note and redo it from blank
   two days later.
 - **Never** copy-paste from a solution. Retyping it from memory is where the learning happens.
+
+### Extra projects
+
+Beyond each module's own `project.md`, [projects/](projects/README.md) holds 33 additional std-only projects
+(a VM, a regex engine, an LSM store, a shell, lock-free structures, an async toolbox, ...). They are written
+to teach: predict-then-run labs, design questions before each milestone, escalating hints, and reflection
+questions. Build as many as you can.
 
 ### The `kata/` crate
 
@@ -186,35 +193,6 @@ Each time the compiler (or a failing test, or Miri) teaches you something, log i
 [PROGRESS.md](PROGRESS.md): **error code → what I wrote → why it's wrong → the fix → the rule**. Review the
 journal on every weekly review day. When you see the same error three times, turn it into a drill:
 write the broken code from memory, predict the error message, then fix it.
-
----
-
-## Advent of Code as a parallel practice track
-
-You already have an Advent of Code habit. Keep it. It's the best *unscripted* practice you can get, and
-it complements this curriculum well. The curriculum gives you structure. AoC gives you problems you haven't
-seen.
-
-- **Cadence.** One or two puzzles a week from past years (any year; 2015–2024 cover everything), done on a
-  weekend or as the project block on a short day. In December, AoC replaces the project block. Keep doing
-  the drills.
-- **Match the puzzles to the module.** Use each puzzle to practice what you're studying:
-
-  | Modules | What to practice on AoC |
-  |---|---|
-  | 00–01 | Clean `main`, parsing with `lines()` and `split_whitespace()`, `parse::<i64>()`, tests on the sample input |
-  | 02–04 | Zero-copy parsing into `&str` slices; enums for instructions; `Result` + `?` instead of `unwrap` in parsing |
-  | 05 | Iterator pipelines, `HashMap` and `HashSet`, `BinaryHeap` with `Reverse` for Dijkstra, `VecDeque` for BFS |
-  | 06–07 | A reusable `Grid<T>` with `Index<(usize, usize)>`, a `Point` with operator traits, borrowing iterators |
-  | 08 | Arena and index graphs instead of `Rc<RefCell>`; trees for parse-heavy puzzles |
-  | 09 | Parallelize the brute-force days with `std::thread::scope` and measure the speedup |
-  | 12 | A small `macro_rules!` for test boilerplate; const-generic fixed grids |
-  | 13 | Make every solution in a year run in under 1 second total. Module 13 §3.13 has the AoC performance checklist; drills 3, 7, 10, 12, and 14 are AoC tools. |
-  | 14 | Refactor your AoC repo: shared `aoc-utils` crate, lints in `[lints]`, docs, no `unwrap` on input |
-
-- **The after-solve ritual** (15 min): (1) clippy pedantic on your solution, (2) compare with one
-  well-regarded community solution and note one idiom, (3) if the puzzle used a reusable technique
-  (flood fill, Dijkstra, interval merge, memoized DFS), add it to your drill log as a kata.
 
 ---
 

@@ -8,8 +8,8 @@ naive one.
 
 This is the whole module in one program: a benchmark harness, profiling, allocation removal,
 byte-level parsing, lookup tables instead of hashing, faster hashing, buffered output, data
-layout, scoped-thread parallelism, and release-profile tuning. It is also exactly what makes an
-Advent of Code solution go from 2 s to 20 ms.
+layout, scoped-thread parallelism, and release-profile tuning. It is also exactly what makes a
+slow parsing-and-aggregation program go from 2 s to 20 ms.
 
 Std-only is the default (the generator, harness and analyzer all need nothing else). A stretch goal
 lets you compare against crates (`rayon`, `memchr`, `rustc-hash`, `criterion`).
@@ -188,7 +188,7 @@ did not help is still a journal entry, and you revert it.
    them with criterion, so you get statistically sound comparisons of small changes.
 6. **PGO.** Build with profile-guided optimization (`cargo pgo` or the manual
    `-Cprofile-generate` / `-Cprofile-use` flow from the rustc book) and journal the gain.
-7. **AoC transfer.** Take your slowest Advent of Code solution and apply the same loop: baseline,
+7. **Transfer.** Take the slowest program you have written (a puzzle solver, a kata, a past project) and apply the same loop: baseline,
    profile, journal, optimize. Aim for under 10 ms per part.
 
 ## 6. Hints (read only when stuck)
