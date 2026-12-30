@@ -72,7 +72,7 @@ fn main() {
 ```
 
 **Predict** all 12 numbers (a "dead code" warning is fine). **Run.** (Observed on 64-bit: `8 16`, `8 8`, `8 8`, `1 8`, `32 48 24`, `24`.)
-**Explain:** which types have a *niche* (an invalid bit-pattern the compiler uses for `None`)? Why does `Option<*const u8>` have none? Why is `Storage<u32, 0>` 24, not smaller, and why is `Storage<u32, 4>` 32 when its inline payload is only `8 + 16 = 24` bytes (where did the other 8 go)? Now re-design `Storage` so `len` is stored once, outside the enum. How much do you save for `N = 4`? Which layout gives the best `size_of::<SmallVec<u8, 16>>()`?
+**Explain:** which types have a *niche* (an invalid bit-pattern the compiler uses for `None`)? Why does `Option<*const u8>` have none? Why is `Storage<u32, 0>` 24, not smaller, and why is `Storage<u32, 4>` 32 when its inline payload is only `8 + 16 = 24` bytes (where did the other 8 go)? Now re-design `Storage` so `len` is stored once, outside the enum, and **measure** `N = 4` and `N = 8`: how much did you save? (Predict first. The honest answer is surprising: work out why the tag still costs 8 bytes, and what you would have to change, e.g. a narrower length type or encoding "inline" in `cap`, before this layout actually wins.) Which layout gives the best `size_of::<SmallVec<u8, 16>>()`?
 
 ### Lab B — moving a pinned value (before M3). Deliberately broken (E0596)
 
@@ -119,7 +119,7 @@ fn main() {
 }
 ```
 
-**Predict:** all three numbers, and which one you would *not* bet on across compiler versions (and why `offset_of!` on a `repr(Rust)` type still compiles). **Run.** **Explain:** if you hold only a `*const Link` and know it is the `link` field of a `Job`, what pointer arithmetic recovers the `*const Job`? Which of `pointer::sub`, `byte_sub` do you want, and what is the pointer-provenance caveat?
+**Predict:** all three numbers, and which one you would *not* bet on across compiler versions (and why `offset_of!` on a `repr(Rust)` type still compiles). **Run.** (Observed with a recent stable rustc: `8`/`8`, `24`, and `Mixed.b at 0`, because `repr(Rust)` is free to reorder the fields; yours may differ.) **Explain:** if you hold only a `*const Link` and know it is the `link` field of a `Job`, what pointer arithmetic recovers the `*const Job`? Which of `pointer::sub`, `byte_sub` do you want, and what is the pointer-provenance caveat?
 Now write down: what goes wrong if `Job` is `repr(Rust)` and you hard-coded `8`?
 
 ### Lab E — `unsafe fn` in edition 2024 (before M1). Deliberately broken (E0133)
@@ -152,7 +152,7 @@ fn main() {
 
 Nodes are owned by the *user* (stack variables, struct fields, `Pin<Box<_>>`); the list **never allocates**.
 
-**R9.** `Link` (two `Cell<*mut Link>`-style pointers + `PhantomPinned`), `Node<T> { link: Link, value: T }` with `#[repr(C)]` and `!Unpin`. `Node::new(value)`, `Node::value(&self) -> &T`, `Node::is_linked(&self) -> bool`.
+**R9.** `Link` (two `Cell<*mut Link>`-style pointers + `PhantomPinned`, plus whatever R12's `len()` forces you to add), `Node<T> { link: Link, value: T }` with `#[repr(C)]` and `!Unpin`. `Node::new(value)`, `Node::value(&self) -> &T`, `Node::is_linked(&self) -> bool`.
 **R10. `BorrowedList<'a, T>`: the sound, safe design.** The list *borrows each node for `'a`*:
 
 ```rust
@@ -164,8 +164,8 @@ pub fn iter(&self) -> Iter<'_, T>;  pub fn iter_mut(&mut self) -> IterMut<'_, T>
 pub fn len(&self) -> usize;  pub fn clear(&mut self);
 ```
 
-`Drop` for the list unlinks everything so every node reports `!is_linked()` afterwards.
-**R11. `IntrusiveList<A>`: the unsafe-API design** (this is what kernels and `intrusive-collections` do). Nodes unlink *themselves* when dropped, in any order relative to the list; the API is `unsafe` where it must be, with a written contract:
+`Drop` for the list unlinks everything so every node reports `!is_linked()` afterwards. Pushing a node that is already linked (for instance one left stale by a `mem::forget`-ed list) must be rejected (panic); say in DESIGN.md what `mem::forget(list)` leaks (with a boxed sentinel, the sentinel).
+**R11. `IntrusiveList<T>`: the unsafe-API design** (this is what kernels and `intrusive-collections` do). Nodes unlink *themselves* when dropped, in any order relative to the list; the API is `unsafe` where it must be, with a written contract:
 
 ```rust
 pub unsafe trait Linked { fn link(this: NonNull<Self>) -> NonNull<Link>; unsafe fn from_link(l: NonNull<Link>) -> NonNull<Self>; }
@@ -175,8 +175,10 @@ impl<T: Linked> IntrusiveList<T> {
 }
 ```
 
+(`IntrusiveList::new()` returns the list by value, so an inline sentinel cannot point at itself yet. Either initialise the ring lazily on the first `push_back` and put "the list must not move while any node is linked" in the `# Safety` contract, or take `Pin<&mut Self>`. A list that is `mem::forget`-ed while nodes are linked also leaves those nodes pointing into dead memory, so the contract must forbid that too.)
+
 Implement `Linked` for `Node<T>` using `offset_of!` (R9 is `repr(C)` for this reason).
-**R12.** Both lists: O(1) push/pop/remove-self, no allocation, `len()` O(1).
+**R12.** Both lists: O(1) push/pop/remove-self, no allocation, `len()` O(1). Caveat for `IntrusiveList`: a node that unlinks itself in `Drop` only knows its two neighbours, so with just `prev`/`next` it cannot decrement a list-side counter. Decide in DESIGN.md how a node finds the counter (e.g. one more pointer in `Link`) or whether `len()` is allowed to be O(n) there. If you add such a pointer, check what it points at after `mem::forget(list)` in the `BorrowedList` case.
 **R13.** A node can be dropped while linked (R11 only) and the list stays consistent; a list dropped while nodes are linked leaves nodes unlinked, in either order.
 **R14.** Tests include a counting-drop payload and a scenario matrix: `{list dropped first, node dropped first}` × `{front, middle, back, only node}`.
 
@@ -265,17 +267,17 @@ Build the clone as `SmallVec::with_capacity(self.len())` and push clones one by 
 
 <details><summary>Hint 6 (shape of solution): self-unlinking drop</summary>
 
-`impl Drop for Link` reads its own `prev` and `next`. If they are non-null: `(*prev).next = next; (*next).prev = prev;` then null both. With a circular list and a sentinel there are *no* special cases for front/back/only-node, which is the whole reason for the sentinel. The list's `Drop` walks the ring and nulls every node's links *before* its sentinel dies.
+`impl Drop for Link` reads its own `prev` and `next`. If they are non-null, it makes its two neighbours point at each other (two writes through raw pointers), then nulls its own links. With a circular list and a sentinel there are *no* special cases for front/back/only-node, which is the whole reason for the sentinel. The list's `Drop` walks the ring and nulls every node's links *before* its sentinel dies. Careful: if the sentinel is itself a `Link` with this `Drop`, it will run `unlink` too, using whatever `prev`/`next` it still holds. Reset the sentinel's own links as well, or the dying sentinel writes into the last node it pointed at (found by running the `!is_linked()` check after dropping the list).
 </details>
 
 ## Acceptance criteria
 
 * `cargo test` green; `cargo clippy --all-targets -- -D warnings` clean.
-* **Miri** (`cargo +nightly miri test`, with `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"`): every test passes, including panic-safety and leak tests. Not optional.
+* **Miri** (`cargo +nightly miri test`, with `MIRIFLAGS="-Zmiri-strict-provenance -Zmiri-symbolic-alignment-check"`): every test passes, including panic-safety tests. Not optional. Tests that deliberately `mem::forget` a `Drain`/`IntoIter`/list leak memory on purpose, and Miri reports that as an error; put them in their own test file and run that file with `-Zmiri-ignore-leaks` added (or free the leaked buffer by hand at the end of the test).
 * **No double drop, no unintended leak:** a `Counted` payload with a global (per test, `thread_local!`) counter of `created`/`dropped`, checked after: normal use, `clear`/`truncate`, `IntoIter` dropped half way, `extend` with an iterator that panics after *k* items, `PanicOnClone` at element 0, *k*, and *last*, `mem::forget(drain)`.
 * `size_of` report in DESIGN.md for `SmallVec<u8,16>`, `<u32,4>`, `<String,2>`, `<u64,0>`, and a comparison with `Vec`. Explain at least one surprising number.
 * "No allocation while inline" integration test using a counting `#[global_allocator]` (a minimal wrapper over `System` using only atomics).
-* `BorrowedList` compile-fail doctests (at least 3) with the expected error codes (`E0597`, `E0505`, and one more you found). **Caveat:** on stable, `rustdoc` only checks that the snippet fails to compile; it does *not* verify the `EXXXX` in `compile_fail,EXXXX` (try a wrong code and see). So also compile each snippet by hand with `rustc --edition 2024` and confirm the code you wrote, and keep a passing twin so the doctest cannot fail for an unrelated reason.
+* `BorrowedList` compile-fail doctests (at least 3) with the expected error codes (`E0597`, `E0505`, and one more you found). **Caveat:** on stable, `rustdoc` only checks that the snippet fails to compile; it does *not* verify the `EXXXX` in `compile_fail,EXXXX` (try a wrong code and see). So also compile each snippet by hand with `rustc --edition 2024` and confirm the code you wrote, and keep a passing twin so the doctest cannot fail for an unrelated reason. Expect more than one code per snippet: because the list has a `Drop` impl, dropping or moving a node while it is linked reports **both** E0505 and E0597. Trim the snippet (or pick the dominant code) until the one you document is the one you get.
 * `IntrusiveList` scenario matrix from R14 (8 scenarios) passes under Miri.
 * `tests/attack.rs` has 6+ attempts, each documented. At least one is a *real* soundness bug you found in your first draft; describe it and the fix in DESIGN.md. (If you found none, you did not attack hard enough: try `mem::forget`, `mem::swap` of values vs nodes, dropping the list inside `iter_mut`'s closure, re-entrancy from `Drop`, and `Clone` that panics.)
 

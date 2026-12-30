@@ -181,7 +181,7 @@ size_t      kv_debug_live_strings(void);   /* kv_dump results not yet freed */
 #endif
 ```
 
-`kv_put` on an existing key replaces the value (the old value's pointer is then invalid: say so in your own comments). Test the C library alone first with a C `main` under ASan/UBSan.
+`kv_put` on an existing key replaces the value (the old value's pointer is then invalid: say so in your own comments). Behaviour the header comments leave open, which you must implement exactly so the wrapper and tests agree: `kv_stats.len` is the number of entries, `.cap` the capacity given to `kv_open`, and `.last_error` the code (`-2`) of the most recent failed `kv_put`, or `0` if none has failed; replacing an existing key in a *full* store succeeds (`0`); `kv_foreach` with a NULL `f` or NULL store returns `0`; `kv_stats_get`, `kv_get` and `kv_dump` with a NULL store do nothing / return NULL. Test the C library alone first with a C `main` under ASan/UBSan.
 **R2. Build.** `tinykv-sys/build.rs` invokes `cc` (via `Command`, honouring `$CC` if set) to compile `kv.c` into an object, then `ar rcs libkv.a` (or `cc -shared` for a dylib: pick static), emits `cargo:rustc-link-search=native={OUT_DIR}`, `cargo:rustc-link-lib=static=kv`, and `cargo:rerun-if-changed=c/kv.c`/`c/kv.h`. It fails with a *readable* message if `cc` is missing.
 **R3. Raw bindings (`tinykv-sys`).** One `unsafe extern "C"` block, hand-written, plus `#[repr(C)] pub struct kv_stats`, the callback type alias, and the opaque `kv_store` type. Use `Option<NonNull<kv_store>>` for the return of `kv_open`, `Option<unsafe extern "C" fn(..)>` for the callback type, `*const c_char` for strings. Add a layout test: `size_of::<kv_stats>() == 12` and `offset_of!(kv_stats, last_error) == 8`, mirrored by a `_Static_assert` in a C test.
 **R4. Safe wrapper (`tinykv`).**
@@ -207,6 +207,8 @@ impl Store {
 
 **R7. Crate.** `wordfreq-c/Cargo.toml`: `[lib] crate-type = ["cdylib", "staticlib", "rlib"]`. Set `[lib] name = "wordfreq"` so the artifacts are `libwordfreq.{a,so,dylib}`. A hand-written `include/wordfreq.h` is the authoritative contract:
 
+Wrap the declarations below in an include guard and `#include <stddef.h>` / `<stdint.h>` (the excerpt omits them; without them `size_t` and `uint32_t` do not compile).
+
 ```c
 typedef struct wf_counter wf_counter;                                   /* opaque */
 typedef struct { const char *word; uint32_t count; } wf_entry;           /* word: borrowed from the counter */
@@ -227,10 +229,14 @@ void        wf_string_free(char *s);                   /* NULL allowed; ONLY for
 const char *wf_version(void);                          /* static, never freed */
 ```
 
-**R8. Implementation constraints.** The counter stores keys as `CString` (decide *why*: so `wf_top` can hand out borrowed `const char *` without copying), `wf_new/wf_free` use `Box::into_raw/from_raw`, every exported function is `#[unsafe(no_mangle)] pub extern "C"`, takes only FFI-safe types, validates every pointer, and **cannot unwind**: the body is wrapped in `catch_unwind(AssertUnwindSafe(..))` returning `WF_E_PANIC` (or `0`/`NULL` for functions without a status). `wf_version` returns a pointer to a `'static` NUL-terminated string (a `c"..."` literal, or `concat!("wordfreq ", env!("CARGO_PKG_VERSION"), "\0").as_ptr()`).
+Details the header excerpt leaves open (put them in the real header's comments): `wf_count` is an exact lookup of the *already lower-cased* key (`wf_count(c, "The")` is `0`); `wf_each` visits entries in the same count-desc, word-asc order as `wf_top`; `wf_report` is one `"<word> <count>\n"` line per entry in that order (as in the session below), and returns NULL for a NULL counter; `wf_top` with `cap == 0` or a NULL `out` returns `0`.
+
+**R8. Implementation constraints.** The counter stores keys as `CString` (decide *why*: so `wf_top` can hand out borrowed `const char *` without copying), `wf_new/wf_free` use `Box::into_raw/from_raw`, every exported function is `#[unsafe(no_mangle)] pub extern "C"`, takes only FFI-safe types, validates every pointer, and **cannot unwind**: the body is wrapped in `catch_unwind(AssertUnwindSafe(..))` returning `WF_E_PANIC` (or `0`/`NULL` for functions without a status). `wf_version` returns a pointer to a `'static` NUL-terminated string (a `c"..."` literal, or `concat!("wordfreq ", env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()`; the `.cast()` is needed because that pointer is `*const u8` and `c_char` is `i8` on Apple silicon).
 **R9. Test hook.** Behind a Cargo feature `test-hooks`, `wf_add(c, "__panic__")` panics inside. The C test checks the call returns `WF_E_PANIC` and the counter is still usable (document what state a panic *midway through* `wf_add` can leave; make `wf_add` build its updates first and apply them after, so the answer is "unchanged").
 **R10. C test program.** `ctest/test.c` (compiled with `-std=c11 -Wall -Wextra -Werror`) exercises every function, includes `_Static_assert(sizeof(wf_entry) == 2 * sizeof(void *), ..)`, passes a callback with user data, passes NULL everywhere NULL is documented, frees everything, and exits 0. A Rust *integration test* builds and runs it with `Command` against both the `staticlib` and the `cdylib`.
 **R11. Example session.** `run.sh` first runs `cargo build -p wordfreq-c --features test-hooks` (so the `__panic__` hook is present), then compiles and runs the C test once against the static archive and once against the shared library.
+
+(The deliberate panic also prints Rust's usual `thread '<unnamed>' panicked at ... hook` message on *stderr* before the `wf_add:` line; that is the panic hook, not a failure.)
 
 ```text
 $ ctest/run.sh
@@ -309,7 +315,7 @@ pub struct Counter { map: HashMap<CString, u32> }
 | *(warning, lint)* `dangling_pointers_from_temporaries` | Lab C | Bind the owner |
 | *(runtime)* ASan: `attempting double-free` / `free(): invalid pointer` | A `*_free` ran twice, or Rust's `Box::from_raw` ran on a pointer C also frees | One owner per allocation; consume `self` in the wrapper; the C-facing `*_free` cannot detect this, so document it |
 | *(linker)* `undefined symbols: _kv_open` / `undefined reference to kv_open` | `build.rs` did not run, the link-search path or library name is wrong, or the C symbol is not exported (`static`) | `cargo:rustc-link-lib=static=kv`; `nm libkv.a` |
-| *(linker)* `Undefined symbols ... _pthread_...` when linking the Rust staticlib from C | A static Rust library needs the system libs std uses | `rustc --print native-static-libs`, add exactly those flags |
+| *(linker)* `undefined reference to pthread_...` / `dlsym` etc. when linking the Rust staticlib from C (typical on Linux; on macOS the list is just `-lSystem -lc -lm`, which `cc` already links, so it may link with no extra flags) | A static Rust library needs the system libs std uses | `rustc --print native-static-libs`, add exactly those flags |
 | *(runtime)* `dyld: Library not loaded` / `error while loading shared libraries` | The loader cannot find the cdylib | `-Wl,-rpath,<dir>` (works on both), or set `LD_LIBRARY_PATH` / `DYLD_LIBRARY_PATH` |
 | *(runtime)* `SIGABRT` "panic in a function that cannot unwind" | Lab E: your catch missed a path | Wrap the whole body; put `catch_unwind` *outside* any code that can panic |
 | *(runtime)* ASan: heap-use-after-free in the C test | Your Rust wrapper freed or invalidated something C still reads | Re-read the lifetime column of your contract table |
@@ -333,7 +339,7 @@ A generic function item `trampoline::<F>` is a *distinct* function per `F`; taki
 
 <details><summary>Hint 4 (concept pointer): panic containment shape</summary>
 
-In the trampoline: `if ctx.panic.is_some() { return; }` first; then `match catch_unwind(AssertUnwindSafe(|| (ctx.f)(k, v))) { Err(p) => ctx.panic = Some(p), Ok(()) => {} }`. In `for_each`, after the C call: `if let Some(p) = ctx.panic.take() { std::panic::resume_unwind(p) }`. Why is `resume_unwind` better than `panic!(..)` here? (It does not run the panic hook a second time.)
+Three steps. In the trampoline: skip the work if a panic is already stored; otherwise run the closure inside `catch_unwind` and stash any payload in the context. In `for_each`, after the C call returns: take the stored payload, if any, and re-raise it with `resume_unwind`. Why is `resume_unwind` better than `panic!(..)` here? (It does not run the panic hook a second time.)
 </details>
 
 <details><summary>Hint 5 (shape of solution): each exported function has the same skeleton</summary>
@@ -353,14 +359,14 @@ Write the skeleton once as a private generic helper (`fn guard<R>(default: R, f:
 
 <details><summary>Hint 6 (shape of solution): finding the artifact from a Rust integration test</summary>
 
-`std::env::current_exe()` is `target/debug/deps/c_abi-<hash>`; the library lives one directory up (`target/debug/libwordfreq.a` / `.dylib` / `.so`; use `cfg!(target_os = "macos")` to pick the extension). **Do not assume** `cargo test` produced the `.a`/`.dylib`: it builds the `rlib` the test links against, not necessarily the `staticlib`/`cdylib` (check with `cargo clean && cargo test` and `ls target/debug`). Make the test run `Command::new(env!("CARGO")).args(["build", "-p", "wordfreq-c", "--features", "test-hooks"])` first (and decide what happens to the feature set when it differs from the test's own). With both `.a` and `.dylib`/`.so` in one directory, `-lwordfreq` picks the dynamic one: for the static run pass the archive path explicitly. Pass `-L`, `-l`, and the native-static-libs flags (hard-code per OS in the test; print what `rustc --print native-static-libs` says in DESIGN.md).
+Do **not** hard-code where `std::env::current_exe()` lives: older Cargo puts it at `target/debug/deps/c_abi-<hash>`, but recent Cargo versions (verified on 1.101) use `target/debug/build/<package>/<hash>/out/c_abi-<hash>` and there is no `deps/` directory at all, so "one directory up" is wrong. Walk `current_exe().ancestors()` to the first directory named `debug` or `release` (or ask `cargo metadata`/honour `CARGO_TARGET_DIR`); the library is `libwordfreq.a` / `.dylib` / `.so` directly in it (use `cfg!(target_os = "macos")` to pick the extension). **Do not assume** `cargo test` produced the `.a`/`.dylib`: it builds the `rlib` the test links against, not necessarily the `staticlib`/`cdylib` (check with `cargo clean && cargo test` and `ls target/debug`). Make the test run `Command::new(env!("CARGO")).args(["build", "-p", "wordfreq-c", "--features", "test-hooks"])` first (and decide what happens to the feature set when it differs from the test's own). With both `.a` and `.dylib`/`.so` in one directory, `-lwordfreq` picks the dynamic one: for the static run pass the archive path explicitly. Pass `-L`, `-l`, and the native-static-libs flags (hard-code per OS in the test; print what `rustc --print native-static-libs` says in DESIGN.md).
 </details>
 
 ## Acceptance criteria
 
 * `cargo build --workspace`, `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` all clean (clippy's `missing_safety_doc` on).
 * The C library compiles with `-std=c11 -Wall -Wextra -Werror` and its C-only test passes under `-fsanitize=address,undefined`.
-* **Leak accounting:** after every test in `tinykv`, `kv_debug_live_stores() == 0 && kv_debug_live_strings() == 0` (a test fixture asserts it in `Drop`). Tests include: error returns mid-operation; a panicking callback; `dump` on UTF-8 failure; double `put` on one key.
+* **Leak accounting:** after every test in `tinykv`, `kv_debug_live_stores() == 0 && kv_debug_live_strings() == 0` (a test fixture asserts it in `Drop`). The counters are process-global and non-atomic, and `cargo test` runs tests on parallel threads, so a naive fixture is both flaky (another test's live store is counted) and a data race: have the fixture hold a static `Mutex` guard for the whole test (and think about what a panicking test does to a `Mutex`), or run these tests with `--test-threads=1`, and say which in DESIGN.md. Tests include: error returns mid-operation; a panicking callback; `dump` on UTF-8 failure; double `put` on one key.
 * `compile_fail` doctests (≥ 3): (a) using a `get` result after `put` (E0502); (b) trying to construct `Store`/`kv_store` by hand; (c) calling `kv_open` without `unsafe` (E0133). **Caveat:** on stable, `rustdoc` only checks that the snippet fails to compile; it does *not* verify the `EXXXX` in `compile_fail,EXXXX` (try a wrong code and see). So also compile each snippet by hand with `rustc --edition 2024` and confirm the code you wrote, and keep a passing twin so the doctest cannot fail for an unrelated reason.
 * Layout agreement test in **both** languages (`size_of`, `offset_of!` vs `sizeof`, `offsetof`, `_Static_assert`) for `kv_stats` and `wf_entry`.
 * `ctest/run.sh` prints `ALL OK` against the static *and* dynamic library; the C test also passes `NULL` to every function where the header allows it, and checks the documented error code for every disallowed NULL.

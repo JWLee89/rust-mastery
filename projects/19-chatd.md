@@ -22,7 +22,7 @@ finish with a client, a loopback test-suite on port 0, and a write-up of when ea
 | `thread::spawn` + `move` closures, `'static` | Handing a `TcpStream` and a `Sender` to a thread | Why must a spawned closure own its captures, and what does `move` actually move? |
 | `thread::scope` | Test clients borrowing the server address | When is a scoped thread strictly better than `spawn` + `Arc`? |
 | `Arc<Mutex<T>>` and guard lifetimes | v1 state shared by all connections | Where does a `MutexGuard` get dropped in your code, and what is held across I/O? |
-| Lock ordering, deadlock, poisoning | v1 uses two locks (rooms, clients) on purpose | How do you prove your code cannot deadlock? What does a panicking thread do to a `Mutex`, and what is your policy? |
+| Lock ordering, deadlock, poisoning | M2 uses one `Mutex<State>`; in M3 you may split it into two locks (rooms, clients) to study ordering | How do you prove your code cannot deadlock? What does a panicking thread do to a `Mutex`, and what is your policy? |
 | Channels: `mpsc::channel` vs `sync_channel` | v2 hub inbox and per-client outbox | What does a bounded channel give you that an unbounded one cannot? What happens to senders when the receiver is dropped, and vice versa? |
 | `JoinHandle`, thread panics | Graceful shutdown must join everything | What does `join()` return when the thread panicked, and what do you do with it? |
 | `TcpStream::try_clone`, `Read`/`Write`/`BufRead` | Independent reader and writer threads on one socket | What is shared between a stream and its clone, and which operations race? |
@@ -109,7 +109,7 @@ fn main() {
 }
 ```
 
-**Predict:** does it print `finished`? **Run it with `timeout 3 ./lab`** (it hangs; exit code 124; on macOS install coreutils and use `gtimeout`). **Explain:** the `Barrier` forces both threads to hold their first lock before either asks for the second. Fix it two ways: (1) impose a global lock order (always `a` then `b`); (2) replace the two mutexes by one. Which of those would you choose for `chatd` v1's `rooms`/`clients` locks, and what does it cost in contention?
+**Predict:** does it print `finished`? **Run it with `timeout 3 ./lab`** (it hangs; exit code 124; if your macOS has no `timeout`, install coreutils and use `gtimeout`). **Explain:** the `Barrier` forces both threads to hold their first lock before either asks for the second. Fix it two ways: (1) impose a global lock order (always `a` then `b`); (2) replace the two mutexes by one. Which of those would you choose for `chatd` v1's `rooms`/`clients` locks, and what does it cost in contention?
 
 ### Lab D — Poisoning (before M3)
 
@@ -176,27 +176,28 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-**Predict:** is `n` 2, 4 or either? **Run it several times** (loopback usually gives 2 or 4 depending on timing). **Explain:** two `write`s do not mean two `read`s. Port `0` asks the OS for a free port: your tests will use this, never a fixed port. Now write a test-only helper that sends `"he"`, flushes, waits for a barrier, then sends `"llo\n"`; your server must still see exactly one line `hello`.
+**Predict:** is `n` 2, 4 or either? **Run it several times** (on macOS loopback you will mostly see 2, occasionally 4; put a short `thread::sleep` in this *scratch* program between the `shutdown` and the `read` and you will see 4 every time, because both writes have then been queued). **Explain:** two `write`s do not mean two `read`s. Port `0` asks the OS for a free port: your tests will use this, never a fixed port. Now write a test-only helper that sends `"he"`, flushes, waits for a barrier, then sends `"llo\n"`; your server must still see exactly one line `hello`.
 
 ## Requirements
 
 ### Protocol (line framing, UTF-8, `\n` terminated, `\r\n` tolerated)
 
-* **R1.** A line is at most **512 bytes** including the terminator. A longer line makes the server send `ERR 413 line too long` and close the connection. A line that is not valid UTF-8 gets `ERR 400 bad encoding` and the connection stays open.
+* **R1.** A line is at most **512 bytes** including the terminator. A longer line makes the server send `ERR 413 line too long` and close the connection. A line that is not valid UTF-8 gets `ERR 400 bad encoding` and the connection stays open. The 512 counts every byte of the terminator (`\r\n` is 2), so 511 payload bytes + `\n` is accepted and 512 payload bytes + `\n` (513 total) is too long. Bytes before an EOF with no terminator are discarded (not a line). **Closing after `ERR 413` must be a lingering close:** if you `close` a socket that still has unread incoming bytes the OS sends RST, which can destroy your `ERR 413` before the client reads it (measured: 1-7% of runs on macOS loopback). Send the error, `shutdown(Write)`, and keep reading and discarding input (with a short read timeout) before dropping the socket. Do not `shutdown(Read)` first.
 * **R2.** Client commands:
 
 | Line | Behaviour |
 |---|---|
-| `/nick NAME` | `NAME` is 1–16 chars of `[A-Za-z0-9_]`, unique server-wide (case-insensitive). Success: `* you are NAME`. Failure: `ERR 409 nick taken` / `ERR 400 bad nick`. Required before anything else: any other command before a nick gets `ERR 401 nick required`. |
-| `/join ROOM` | Same charset as nick, up to 24 chars. Leaves the current room, joins (creating it if needed). Everyone in the old room sees `* NAME left`, everyone in the new room (including you) sees `* NAME joined ROOM`. |
-| `/leave` | Leave the current room. Empty rooms are deleted. |
+| `/nick NAME` | `NAME` is 1–16 chars of `[A-Za-z0-9_]`, unique server-wide (case-insensitive). Success: `* you are NAME`. Failure: `ERR 409 nick taken` / `ERR 400 bad nick`. Required before anything else: any other command before a nick gets `ERR 401 nick required` (this includes unknown `/commands` and chat text; only `/nick` and `/quit` are allowed before a nick). A second `/nick` after one succeeded gets `ERR 400 nick already set`. |
+| `/join ROOM` | Same charset as nick, up to 24 chars (else `ERR 400 bad room`). Leaves the current room, joins (creating it if needed). Everyone in the old room sees `* NAME left`, everyone in the new room (including you) sees `* NAME joined ROOM`. |
+| `/leave` | Leave the current room (members remaining see `* NAME left`; the leaver sees nothing; no room: no-op). Empty rooms are deleted. |
 | `/rooms` | `* rooms: a(3) b(1)` sorted by name. |
-| `/who` | `* who ROOM: alice bob` sorted. |
-| `/msg NAME TEXT` | Private message to one user (`[pm from NAME] TEXT` to the target; `* sent` to the sender). Unknown target: `ERR 404 no such user`. |
+| `/who` | `* who ROOM: alice bob` sorted; `ROOM` is your current room (no room: `ERR 412 join a room first`). `/rooms` with no rooms prints `* rooms: `. |
+| `/msg NAME TEXT` | Private message to one user (`[pm from NAME] TEXT` to the target; `* sent` to the sender). Unknown target (matched case-insensitively): `ERR 404 no such user`; missing target or text: `ERR 400 unknown command`. |
 | `/quit` | `* bye` then close. |
 | unknown `/command` | `ERR 400 unknown command` |
 | anything else not starting with `/` | A chat line to the current room: `[ROOM] NAME: TEXT` to every member **including the sender**. No room: `ERR 412 join a room first`. |
 
+* **Pinned down:** an empty line (after stripping `\r\n`) is ignored silently. `/join` to the room you are already in is a leave plus a join (both announcements). Do not assert in tests that the *first* line a client reads after `/join` is its own `* NAME joined ROOM`: with copy-out broadcasting in v1, another client's join announcement can overtake yours (only per-sender FIFO is promised, see R3), so read until you see your own line.
 * **R3.** Messages from one client to one room are delivered to every recipient **in the order sent** (per-sender FIFO). No promise is made about interleaving across senders. (Test it. Then say in DESIGN.md which of your designs makes this true and why.)
 * **R4.** Disconnect (clean or abrupt) removes the client from rooms and broadcasts `* NAME left`. No resources leak: after N connect/disconnect cycles, the thread count returns to baseline (assert via a counter, see Acceptance).
 
@@ -211,11 +212,12 @@ impl Server {
     pub fn local_addr(&self) -> SocketAddr;                // for port 0
     pub fn client_count(&self) -> usize;
     pub fn shutdown(self) -> thread::Result<()>;           // graceful, joins everything
+    pub fn live_threads(&self) -> Arc<AtomicUsize>;        // accounting counter; clone it out BEFORE shutdown(self) consumes the Server
 }
 ```
 
 * **R5 (v2 backpressure).** Each client has a bounded outbox of `outbox_capacity` messages. If a client's outbox is full when the hub tries to enqueue, the hub **disconnects that client** (the message is not delivered to it; log `slow client NAME dropped`). A single stalled client must never delay delivery to others. Test with a client that never reads.
-* **R6 (shutdown).** `shutdown()` stops accepting, tells every client `* server shutting down`, closes all sockets, joins all threads, and returns. It completes within 1 s even with idle and stalled clients connected.
+* **R6 (shutdown).** `shutdown()` stops accepting, tells every client `* server shutting down`, closes all sockets, joins all threads, and returns. It completes within 1 s even with idle and stalled clients connected. A stalled client's writer is blocked inside `write_all`, so shutdown needs a *force* step (Hint 2) after a short grace period; closing every socket immediately would race the farewell line out of the queue, so healthy clients must still receive `* server shutting down` before EOF. Decide the grace period and defend it.
 * **R7 (limits).** More than `max_clients` simultaneous connections: the (n+1)th gets `ERR 503 server full` and is closed.
 * **R8 (client binary).** `chat-client ADDR` has a stdin->socket thread and a socket->stdout thread over `try_clone`. EOF on stdin half-closes the write side; the program exits when the server closes.
 
@@ -237,7 +239,7 @@ hello                             [rust] alice: hello      <- bob also saw "* bo
 |---|---|---|
 | M1 | Line reader with framing + one-connection echo, thread-per-connection | Lab F test passes (split writes), R1 enforced, 1 client works |
 | M2 | v1: `Arc<Mutex<State>>`, nick/join/leave/chat, broadcast **under the lock** (deliberately) | Multi-client tests pass; you can reproduce a stalled-client freeze |
-| M3 | v1 fixed: two locks with an order, or copy-out-then-write; poisoning policy; cleanup via `Drop` guard | Stalled-client test no longer freezes others; killing a connection thread leaves state consistent |
+| M3 | v1 fixed: copy-out-then-write **plus** a write timeout or per-client outbox (copy-out alone still freezes everyone behind the stalled client), optionally two locks with an order; poisoning policy; cleanup via `Drop` guard | Stalled-client test no longer freezes others; killing a connection thread leaves state consistent |
 | M4 | v2: hub thread + per-client writer thread + `sync_channel` outboxes | Same test-suite passes on v2; R5 slow-client test passes |
 | M5 | Graceful shutdown (both versions) + thread accounting | R6 test; thread counter returns to 0 |
 | M6 | Client binary + loopback integration tests with `thread::scope` | Scripted multi-client scenario test, deterministic, no sleeps |
@@ -263,9 +265,13 @@ src/proto.rs        pub enum Command<'a> { Nick(&'a str), Join(&'a str), Leave, 
                     pub fn parse_line(line: &str) -> Result<Command<'_>, ProtoError>;   // zero-copy: borrows the line
                     pub struct LineReader<R> { inner: BufReader<R>, buf: String, max: usize }
                     impl<R: Read> LineReader<R> { pub fn next_line(&mut self) -> io::Result<Option<&str>>; }
+                    // too-long and bad-UTF-8 must be distinguishable from each other and from real I/O errors: return e.g. Line { Text(&str), TooLong, BadEncoding },
+                    // or a custom error type; an io::Error of kind InvalidData alone cannot tell them apart. buf is better as Vec<u8> (read_until) than String.
+                    // The empty line has no Command variant: handle it before parse_line.
 src/v1.rs           struct State { rooms: HashMap<String, Vec<ClientId>>, clients: HashMap<ClientId, ClientInfo> }
                     type Shared = Arc<Mutex<State>>;     fn connection(shared: Shared, stream: TcpStream, id: ClientId) -> io::Result<()>;
-src/v2.rs           enum Event { Connected { id, outbox: SyncSender<Arc<str>> }, Line { id, text: String }, Disconnected { id }, Shutdown }
+src/v2.rs           enum Event { Connected { id, outbox: SyncSender<Arc<str>>, stream: TcpStream /* hub-side clone for forced close */ }, Line { id, text: String },
+                           BadLine { id, too_long: bool } /* reader cannot write, so it reports ERR 400/413 via the hub */, Disconnected { id }, Shutdown }
                     fn hub(rx: Receiver<Event>, cfg: &Config);                         // owns State
                     fn reader(id: ClientId, stream: TcpStream, hub: Sender<Event>);    // parses, forwards
                     fn writer(stream: TcpStream, outbox: Receiver<Arc<str>>);          // owns the write half
@@ -299,7 +305,7 @@ tests/loopback.rs
 
 <details><summary>Hint 1: nudge — reading one line safely</summary>
 
-`BufRead::read_line` reads until `\n` with no limit. Look at `Read::take`: if you wrap the underlying reader in `take(max + 1)` for each call, what does `read_line` return when the line is too long? Convince yourself you can tell "line too long" apart from "EOF without newline". (`take` consumes its reader: look at `Read::by_ref`. Also check what `read_line` does with invalid UTF-8 versus `read_until` into a `Vec<u8>`.)
+`BufRead::read_line` reads until `\n` with no limit. Look at `Read::take`: if you wrap the underlying reader in `take(max + 1)` for each call, what does `read_line` return when the line is too long? Convince yourself you can tell "line too long" apart from "EOF without newline". (Careful with the off-by-one: with `take(max + 1)` a 513-byte line that *does* end in `\n` is read whole, so "no trailing newline" is not enough to detect it; check the length too, or use `take(max)`. `take` consumes its reader: look at `Read::by_ref`. Also check what `read_line` does with invalid UTF-8 versus `read_until` into a `Vec<u8>`.)
 </details>
 
 <details><summary>Hint 2: concept pointer — one `TcpStream`, two threads</summary>
@@ -310,6 +316,8 @@ tests/loopback.rs
 <details><summary>Hint 3: concept pointer — how to avoid writing while locked</summary>
 
 A guard is a borrow of the mutex. If you collect what you need into a `Vec` *owned by you* and `drop(guard)` (or end its block) before calling `write_all`, the lock is released during I/O. What state may change between your unlock and your write, and why is that acceptable for chat but would not be for a bank balance?
+
+**Warning, found by building it:** copy-out alone does *not* satisfy the slow-client criterion. The broadcasting thread writes to recipients one after another, so a stalled client early in the list (rooms keep join order) blocks that write and everyone behind it stops receiving (measured: the observer stalls forever). You need one of: a per-socket `set_write_timeout` after which you drop the client, or a per-client outbox (Design decision 7b). Also two connection threads can now write to the same socket concurrently and may interleave bytes mid-line once buffers fill; a per-socket write lock fixes that but is a lock held across I/O, so reconcile it with ground rule 4 explicitly.
 </details>
 
 <details><summary>Hint 4: shape — waking a blocked `accept`</summary>
@@ -327,11 +335,11 @@ The hub is `for ev in rx { match ev { ... } }`. When every `Sender<Event>` is go
 * `cargo test` green; `cargo clippy --all-targets -- -D warnings`; `cargo fmt --check`. All tests run over loopback with port `0`; no fixed ports; whole suite < 10 s and passes 50 times in a row (`for i in $(seq 50); do cargo test -q || break; done`).
 * **Protocol tests:** split writes (Lab F), two lines in one write, a 513-byte line, invalid UTF-8 bytes, `\r\n`, empty line (ignored), nick collisions differing in case.
 * **Concurrency tests:** 50 clients join one room and each sends 100 numbered messages; every client receives all 5,000 lines, and per-sender order is preserved (R3).
-* **Slow client:** a client that never reads while others chat: v1-fixed and v2 continue delivering to others within 200 ms; in v2 the slow client is dropped once its socket buffers and then its outbox (`outbox_capacity`) fill. Socket buffers on loopback can hold megabytes, so the stalling test must send enough data to fill them (calibrate, do not guess).
+* **Slow client:** a client that never reads while others chat: v1-fixed and v2 continue delivering to others within 200 ms; in v2 the slow client is dropped once its socket buffers and then its outbox (`outbox_capacity`) fill. Socket buffers on loopback can hold hundreds of KB to megabytes (about 0.55 MB per connection on macOS aarch64, roughly 1,300 lines of 400 bytes), so the stalling test must send enough data to fill them (calibrate, do not guess). **Pace the healthy chatter** (send a line, wait for your own echo, repeat) and make observers read on their own thread: a flood from a sender that does not wait lets a *healthy* client's small outbox (e.g. 16) overflow and get dropped, which fails the test on a correct server (measured: 19 of 30 runs). Detect "slow client was dropped" by waiting for `* slow left` on an observer, never by sleeping.
 * **Cleanup/accounting:** a `Arc<AtomicUsize>` live-thread counter (incremented at thread start, decremented by a `Drop` guard at thread end, so it also fires on panic) is 0 after `shutdown()`; 200 connect/disconnect cycles leave `client_count() == 0` (wait for deregistration with a channel or `Condvar` plus a deadline, never a fixed sleep).
-* **Poison test:** a panic injected (behind `#[cfg(test)]`) while holding the v1 lock must not take the whole server down (your policy applies, and is asserted).
+* **Poison test:** a panic injected while holding the v1 lock (`#[cfg(test)]` code in `src/` is invisible to `tests/loopback.rs`, which links the library built *without* `cfg(test)`; so either write this test as a unit test inside `src/`, or put the hook behind a cargo feature such as `fault`, run with `cargo test --features fault`, and say so in DESIGN.md) must not take the whole server down (your policy applies, and is asserted).
 * **Shutdown test:** completes in < 1 s with 20 clients connected, one of them stalled.
-* **Join results:** `shutdown()` surfaces a panicked thread as `Err` (test by injecting a panic in a connection thread).
+* **Join results:** `shutdown()` surfaces a panicked thread as `Err` (test by injecting a panic in a connection thread, same injection caveat as above). This needs the accept loop to keep, and periodically reap via `JoinHandle::is_finished`, the connection `JoinHandle`s while remembering any panic payload; keeping every handle forever would itself leak across 200 connect/disconnect cycles.
 * No `unwrap()`/`expect()` in `src/` outside of one documented infallible spot; `grep -n "unwrap()\|expect(" src | wc -l` is reported in DESIGN.md.
 * Optional: run the suite with `RUST_TEST_THREADS=1` and again with `--release`, and explain any difference.
 

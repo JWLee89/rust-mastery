@@ -142,29 +142,29 @@ fn main() {
 
 ### Document model
 
-* **R1.** `NodeKind::Element { tag: String, attrs: Vec<(String, String)> }` and `NodeKind::Text(String)`. Elements may have children; text nodes may not (make "text with children" unrepresentable, or return an error; say which and why).
+* **R1.** `NodeKind::Element { tag: String, attrs: Vec<(String, String)> }` and `NodeKind::Text(String)`. Elements may have children; text nodes may not (make "text with children" unrepresentable, or return an error such as `DomError::TextHasNoChildren` from `append_child`/`insert_before`; say which and why). Whatever you pick, a failed operation must leave the tree unchanged (do the checks before the first mutation).
 * **R2.** Attribute names are lower-cased on parse; `class` is a space-separated list; `id` is unique *per document only by convention* (do not enforce, but `get_element_by_id` returns the first in document order).
 * **R3.** Operations on both versions (the trait is optional; the *behaviour* is required):
 
 | Operation | Semantics |
 |---|---|
 | `append_child(parent, child)` | Adds as last child. If `child` already has a parent, it is first detached (a *move*). Appending a node under its own descendant (or itself) returns `Err(DomError::WouldCreateCycle)`. |
-| `insert_before(parent, child, reference)` | `reference` must be a child of `parent` else `Err(NotAChild)`. |
+| `insert_before(parent, child, reference)` | `reference` must be a child of `parent` else `Err(NotAChild)`. `child == reference` is a no-op `Ok(())`. If `child` is already a child of `parent` it is a move: compute the insertion index only *after* detaching `child`. Same cycle rule as `append_child`. |
 | `remove(node)` | Detaches from its parent. The subtree stays valid and owned by whoever still holds the handle. |
 | `parent(node)`, `children(node)`, `first_child`, `next_sibling`, `prev_sibling` | Navigation. Roots have no parent. |
-| `descendants(node)` | Pre-order iterator, lazy. |
+| `descendants(node)` | Pre-order iterator, lazy. Yields `node` itself first (this is what Hint 2's stack implies); `query_*` skip it. |
 | `text_content(node)` | Concatenated text of all descendant text nodes, document order. |
-| `to_html(node)` | Serialises back; escapes `&`, `<`, `>` in text and `"` in attributes. |
+| `to_html(node)` | Serialises back; escapes `&`, `<`, `>` in text and `&`, `"` in attribute values (attribute `&` must be escaped or `parse(to_html(t))` will not round-trip). Valueless attributes serialise as `name=""`. Void elements serialise as `<br>` with no closing tag and no children. Iterative, so deep trees work. |
 
 ### Parser
 
-* **R4.** Grammar: `<tag a="x" b='y' c>children</tag>`, text, void elements `br`, `hr`, `img`, `input` (no closing tag), `<!-- comments -->` (dropped), and the entities `&amp; &lt; &gt; &quot;`. Unclosed or mismatched tags are errors with `(line, col)` — no browser-style error recovery.
-* **R5.** `parse(&str) -> Result<Document, ParseError>`. The parser works on `&str` and allocates `String`s only for node data, never for scanning.
+* **R4.** Grammar: `<tag a="x" b='y' c>children</tag>`, text, void elements `br`, `hr`, `img`, `input` (no closing tag), `<!-- comments -->` (dropped), and the entities `&amp; &lt; &gt; &quot;`. Unclosed or mismatched tags are errors with `(line, col)` — no browser-style error recovery. Pin these down before writing error tests: positions are 1-based, `col` counts `char`s; a mismatched or stray close tag is reported at its `<`; an unclosed element at its own opening `<` (the innermost unclosed one); a bad entity at its `&`; an unterminated comment at its `<!--`. Tag and attribute names are lower-cased. Text is kept verbatim (whitespace-only text nodes are real text nodes). A bare `&` or an unknown entity such as `&nbsp;` is an error. `<x/>` self-closing syntax, unquoted attribute values and `<!DOCTYPE>` are errors; `<br>` is accepted and `</br>` is a stray close tag. A valueless attribute has value `""`.
+* **R5.** `parse(&str) -> Result<Document, ParseError>`. `Document` is up to you; the simplest is a synthetic root element (e.g. tag `#document`, which `to_html` serialises as just its children) holding the top-level nodes, so that text and several top-level elements have a parent. The parser works on `&str` and allocates `String`s only for node data, never for scanning.
 
 ### Selectors
 
-* **R6.** Grammar: compound selectors `tag`, `.class`, `#id`, `*`, `tag.class#id.other`; attribute presence/equality `[href]`, `[type="text"]`; combinators: descendant (space), child (`>`); comma-separated lists.
-* **R7.** `query_all(root, &Selector) -> Vec<NodeHandle>` in document order, no duplicates (a node matched by two comma alternatives appears once). `query_first` stops early.
+* **R6.** Grammar: compound selectors `tag`, `.class`, `#id`, `*`, `tag.class#id.other`; attribute presence/equality `[href]`, `[type="text"]`; combinators: descendant (space), child (`>`); comma-separated lists. Attribute values must be quoted (single or double); `[a=b]` is an error. Tag and attribute names match lower-cased; class and id values are case-sensitive.
+* **R7.** `query_all(root, &Selector) -> Vec<NodeHandle>` in document order, over the descendants of `root` (not `root` itself, like DOM `querySelectorAll`; ancestors of `root` still take part in combinator matching), no duplicates (a node matched by two comma alternatives appears once). `query_first` stops early.
 * **R8.** Parse selectors into a `Selector` AST (enum), then match right-to-left starting from the candidate node, walking `parent` links. This is why parent pointers exist.
 
 Example session:
@@ -191,14 +191,14 @@ $ domtree page.html 'ul li, ol li' --count
 | M1 | v1 node + build tree by hand + navigation + `to_html` | Round-trip test for hand-built trees; no `RefCell` panics |
 | M2 | v1 mutation: `append_child` (with move), `insert_before`, `remove`, cycle check | After any sequence of ops, every child's `parent` is its real parent (invariant test) |
 | M3 | Leak proofs | Build/mutate/drop 10,000 random trees: live `DropLog` count returns to 0; after running queries, `strong_count` and `weak_count` of every node are back to their pre-query values (queries must not leave stray handles) |
-| M4 | Parser (`parse`, `ParseError`) | Error tests with exact positions; `parse(to_html(t)) == t` structurally |
+| M4 | Parser (`parse`, `ParseError`) | Error tests with exact positions; `parse(to_html(t)) == t` structurally (compare kind and children recursively, never by `Rc` identity; restrict `t` to trees with no empty and no adjacent text nodes, which re-parse as one node, and no void element with children) |
 | M5 | Selectors (parse + match + `query_all`) | 25+ selector tests including combinator edge cases |
 | M6 | v2 arena version (same API) with generational ids | Shared test suite passes for both; stale-id tests pass |
 | M7 | Benchmarks + `COMPARISON.md` | Table: build, query, move-subtree, memory (`size_of` per node + counts), for 100k nodes |
 
 | # | Think first | Checkpoint question |
 |---|---|---|
-| M0 | What does the live-count global look like? (`thread_local! { static LIVE: Cell<usize> }` or a `Rc<Cell<usize>>` captured by each value?) Which is simpler to reason about and why is `static mut` out? | After `drop(a); drop(b)` in Lab A, what is `LIVE`? After the `Weak` fix? |
+| M0 | What does the live-count global look like? (`thread_local! { static LIVE: Cell<usize> }` or a `Rc<Cell<usize>>` captured by each value?) Which is simpler to reason about and why is `static mut` out? Note `cargo test` runs each test on its own thread: a `thread_local!` counter is per test, a process-wide atomic would make parallel tests see each other's nodes. Each node needs to *own* a `DropLog` field so that dropping the node decrements the count. | After `drop(a); drop(b)` in Lab A, what is `LIVE`? After the `Weak` fix? |
 | M1 | Who owns a node? Who can see it? What is the type of `children()`: `Vec<Handle>`, `Ref<'_, [Handle]>`, or an iterator? | Why can `Node::tag(&self)` not return `&str` here? What did you pick instead? |
 | M2 | Write the *order of steps* of `append_child` when `child` already has a parent. At which step is each `RefCell` borrowed and released? | Where could two borrows of the *same* `RefCell` overlap, and how does your step order avoid them? |
 | M3 | What is the invariant that proves no leak, in one sentence? | What are `strong_count` and `weak_count` of root, a mid node and a leaf in a 3-level tree? Show your test output. |
@@ -223,6 +223,7 @@ src/arena_dom.rs    pub struct Arena;  #[derive(Copy, Clone, PartialEq, Eq, Hash
 src/parser.rs       pub fn parse(input: &str) -> Result<Document, ParseError>;     struct Lexer<'a> { src: &'a str, chars: Peekable<CharIndices<'a>>, .. }
 src/selector.rs     pub enum Combinator { Descendant, Child }  pub struct Compound { .. }  pub struct Selector { .. }
 src/error.rs        DomError, ParseError { line, col, kind }
+src/main.rs         optional CLI for the example session (`domtree page.html '<selector>' [--count]`)
 tests/shared_suite.rs
 ```
 
@@ -246,7 +247,7 @@ tests/shared_suite.rs
 | **E0382** borrow of moved value | passing a `Rc` handle into `append_child` then reusing it | `NodeRef` is not `Copy`. | `NodeRef::clone(&h)` where you genuinely want two owners; or take `&NodeRef` in the API. |
 | **E0597** `x` does not live long enough | `let t = { let h = NodeRef::new(..); h.tag() };` returning a `Ref` that borrows the block-local `h` | The `Ref<'_, _>` borrows the handle, which is dropped at the end of the block. | Keep the owning handle alive in the outer scope, or convert to owned data before the block ends. |
 | **E0599** method `insert` exists for `HashSet<..>` but its trait bounds were not satisfied (`RefCell<NodeData>: Hash`) | using nodes as `HashSet` keys for de-duplication in `query_all` | `Rc<RefCell<..>>` has no identity-based `Hash`. | Key on `Rc::as_ptr(..) as usize` and explain why that is valid only while the node is alive. |
-| **BorrowMutError** (runtime) | `append_child` holds `parent.borrow_mut()` then calls a method that `borrow()`s `parent` (e.g. the cycle check) | Runtime refcount of borrows, the price of `RefCell`. | Shrink the guard's scope: compute, drop the guard, then mutate. |
+| **`BorrowError` / `BorrowMutError`** (runtime panics, no compile error) | `append_child` holds `parent.borrow_mut()` then calls a method that `borrow()`s `parent` (e.g. the cycle check): that panics with `BorrowError` (`RefCell already mutably borrowed`). The mirror image, holding a `borrow()` and then calling `borrow_mut()`, panics with `BorrowMutError` (`RefCell already borrowed`, as in Lab C). | Runtime refcount of borrows, the price of `RefCell`. | Shrink the guard's scope: compute, drop the guard, then mutate. Predict which of the two panics each of your buggy variants gives; a `#[should_panic(expected = "...")]` string must match the right message. |
 
 <details><summary>Hint 1: nudge — setting a parent</summary>
 
@@ -265,7 +266,7 @@ Detaching `c` from `p` changes **two** nodes: `p.children` loses `c`, and `c.par
 
 <details><summary>Hint 4: shape — right-to-left selector matching</summary>
 
-`matches(node, selector)`: the last compound must match `node` itself. For a child combinator, the previous compound must match `node.parent()`. For a descendant combinator, it must match *some* ancestor, so try each ancestor: that is a loop (or recursion) with backtracking. Write it recursively over `&[(Combinator, Compound)]` slices.
+`matches(node, selector)`: the last compound must match `node` itself. For a child combinator, the previous compound must match `node.parent()`. For a descendant combinator, it must match *some* ancestor, so try each ancestor: that is a loop (or recursion) with backtracking. Write it recursively over `&[(Combinator, Compound)]` slices (the first entry has no combinator to its left: store each combinator with the compound on its *right* and ignore it for entry 0, or use `Option<Combinator>`).
 </details>
 
 <details><summary>Hint 5: shape — generation check</summary>
@@ -278,10 +279,10 @@ Detaching `c` from `p` changes **two** nodes: `p.children` loses `c`, and `c.par
 * `cargo test` green; `cargo clippy --all-targets -- -D warnings`; `cargo fmt --check`.
 * **Leak tests:** (a) strong-cycle control test leaks (asserts `live() > 0` after drop; clean up manually so the suite stays clean), (b) real tree frees all, (c) after `remove(subtree)` and dropping the handle, `live()` drops by exactly the subtree's size, (d) `Rc::strong_count` of every node in a freshly built tree == 1 (+ handles you hold), `weak_count` == number of children.
 * **No borrow panics:** a randomised op test (5,000 sequences of 50 ops, hand-written LCG) never panics; one dedicated `#[should_panic]` test provokes `BorrowMutError` on purpose and a second test shows your API's safe path for the same scenario.
-* Parser: 20+ cases including deep nesting (depth 10,000 must not overflow the stack: your *drop*, *to_html* and *descendants* must be iterative or you must document the limit and enforce it with an error).
+* Parser: 20+ cases including deep nesting (depth 10,000 must not overflow the stack: your *drop*, *to_html* and *descendants* must be iterative or you must document the limit and enforce it with an error). Check that this is not vacuous: with the default recursive drop, the v1 tree overflowed a debug-build test thread at depth 5,000 (a stack overflow *aborts* the whole test binary, it is not a catchable panic). Also note that the parser appending each new node through the cycle-checked `append_child` walks up `parent` links every time, so a depth-10,000 parse is O(n * depth); give the parser an internal attach that skips the check (a brand-new node cannot create a cycle) and say why that is sound.
 * Selectors: all examples in R6, plus empty selector, trailing combinator, unknown character, and duplicate-match de-duplication.
 * Shared suite passes on both implementations; arena stale-id tests pass.
-* Miri on the arena version passes (`cargo +nightly miri test`).
+* Miri on the arena version passes (`cargo +nightly miri test`). Miri is 100x+ slower: guard the 5,000x50 random test and the depth-10,000 test with `cfg!(miri)` and shrink them (e.g. 20 sequences, depth 200), or the run will not finish. With no `unsafe` in the crate Miri mostly confirms there is nothing to find; say so in `DESIGN.md`.
 * M7: `COMPARISON.md` with numbers and a paragraph per row explaining the *cause*.
 
 ## Reflection

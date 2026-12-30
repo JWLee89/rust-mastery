@@ -80,7 +80,7 @@ impl fmt::Display for [u8; 20] {
 fn main() {}
 ```
 
-**Predict:** code and the *rule* quoted by the compiler's help text. **Run it.** Fix it **two ways**: (a) an *owning* newtype `struct Hash([u8; 20])`; (b) a *borrowing* adapter `struct Hex<'a>(&'a [u8])` or a free function. **Explain:** orphan rule (at least one of trait/type must be local). For each fix, state what `size_of` is and whether a copy happens when you call `format!("{}", …)`. Why does `{:02x}` zero-pad where `{:x}` did not?
+**Predict:** code and the *rule* the compiler's note points you to. **Run it.** Fix it **two ways**: (a) an *owning* newtype `struct Hash([u8; 20])`; (b) a *borrowing* adapter `struct Hex<'a>(&'a [u8])` or a free function. **Explain:** orphan rule (at least one of trait/type must be local). For each fix, state what `size_of` is and whether a copy happens when you call `format!("{}", …)`. Why does `{:02x}` zero-pad where `{:x}` did not?
 
 ### Lab 3 — before M4: a file name that is not a `String`
 
@@ -98,7 +98,7 @@ fn main() {
 }
 ```
 
-**Predict** four lines (which one contains `U+FFFD`?). **Run it.** Then create such a file on disk (`printf` or a tiny Rust program using `File::create(name)`) and confirm `ls` shows it and `fs::read_dir` returns it. **Explain:** on Unix a path is a sequence of bytes with no `/` or NUL; `OsStr` models that. If you stored `to_string_lossy()` in a tree entry, two *different* files could collapse to the same name. Which of your tests would detect that?
+**Predict** four lines (which one contains `U+FFFD`?). **Run it.** Then try to create such a file on disk with a tiny Rust program using `File::create(name)`. **Platform trap:** on Linux (ext4/tmpfs) this works, and you can confirm `ls` shows it and `fs::read_dir` returns it. On **macOS, APFS rejects non-UTF-8 names** and `File::create` fails with `EILSEQ` (`Illegal byte sequence`, os error 92), so record what you get. Your non-UTF-8 test must then detect that error and skip with an `eprintln!` (or run on Linux/CI); the byte-level logic can still be unit-tested on in-memory names such as `OsStr::from_bytes(b"caf\xe9.txt")`. **Explain:** on Unix a path is a sequence of bytes with no `/` or NUL; `OsStr` models that. If you stored `to_string_lossy()` in a tree entry, two *different* files could collapse to the same name. Which of your tests would detect that?
 
 ### Lab 4 — before M4: returning a path
 
@@ -153,7 +153,7 @@ Also: feeding the same data in chunks of every size 1..=130 gives identical dige
 **R3 — Object format (identical to Git's pre-compression bytes).** Stored bytes = `<kind> <len>\0<body>`; id = SHA-1 of those bytes.
 - blob body = file bytes.
 - tree body = entries sorted as Git sorts them, each `<mode-octal-ascii> <name-bytes>\0<20 raw hash bytes>`; modes `100644` (file), `100755` (executable), `40000` (tree — note: no leading zero). **Sorting trap:** Git compares names as if directory names had a trailing `/`.
-- commit body = `tree <hex>\n` + zero or more `parent <hex>\n` + `author Name <email> <unix-ts> <tz>\n` (e.g. `author T <t@x> 1700000000 +0000`) + `committer …\n` (same shape) + `\n` + message.
+- commit body = `tree <hex>\n` + zero or more `parent <hex>\n` + `author Name <email> <unix-ts> <tz>\n` (e.g. `author T <t@x> 1700000000 +0000`) + `committer …\n` (same shape) + `\n` + message. The stored message ends with exactly one `\n` (`git commit-tree -m first` stores `first\n`; add it yourself if the user's `-m` text lacks one).
 Objects are written to `.gitlet/objects/ab/cdef…` **uncompressed**, via a temp file in the same directory + `rename` (atomic, idempotent: writing an existing object is a no-op).
 
 **R4 — Repository layout.** `.gitlet/{HEAD, index, objects/, refs/heads/<name>}`. `HEAD` is `ref: refs/heads/main\n` or a bare 40-hex id (detached). Ref names are validated: no `..`, no leading `/`, no NUL, no empty component, no trailing `.lock`.
@@ -175,11 +175,11 @@ gitlet ls-tree <hex>                 gitlet merge-base <rev1> <rev2>
 ```
 `<rev>` is a branch name, `HEAD`, a full hex id, or a unique hex prefix ≥ 4 chars (ambiguous prefix is an error that lists candidates).
 
-**R7 — Diff.** Line-based, LCS (dynamic programming) producing hunks in unified format with `@@ -a,b +c,d @@` headers. Handles: empty files, no trailing newline (`\ No newline at end of file`), identical files (no output), binary (contains NUL → `Binary files differ`). Memory: the DP table for two 5 000-line files must not exceed ~100 MB (see Implementation guidance).
+**R7 — Diff.** Line-based, LCS (dynamic programming) producing hunks in unified format with `@@ -a,b +c,d @@` headers. Match Git's header rule: a count of exactly `1` is omitted (`@@ -1 +1 @@`, not `@@ -1,1 +1,1 @@`), and an empty side is `0,0` (`@@ -0,0 +1 @@` when diffing an empty file against a one-line file). Where several minimal edit scripts exist, Git (Myers) and a DP-LCS may pick different ones, so compare against `git diff --no-index` only on pairs whose minimal script is unique. Handles: empty files, no trailing newline (`\ No newline at end of file`), identical files (no output), binary (contains NUL → `Binary files differ`). Memory: the DP table for two 5 000-line files must not exceed ~100 MB (see Implementation guidance).
 
-**R8 — Merge base.** `merge_base(a, b) -> Result<Option<Hash>, Error>`: all common ancestors, minus those that are ancestors of another common ancestor. One left → return it. None → `Ok(None)`. More than one (criss-cross) → `Err(Error::AmbiguousMergeBase(Vec<Hash>))`. Required test DAGs: linear, simple fork, merge diamond, criss-cross, disjoint histories, `a` an ancestor of `b`.
+**R8 — Merge base.** `merge_base(a, b) -> Result<Option<Hash>, Error>`: all common ancestors (a commit counts as its own ancestor, so if `a` is an ancestor of `b` the answer is `a`), minus those that are ancestors of another common ancestor. One left → return it. None → `Ok(None)`. More than one (criss-cross) → `Err(Error::AmbiguousMergeBase(Vec<Hash>))`. Required test DAGs: linear, simple fork, merge diamond, criss-cross, disjoint histories, `a` an ancestor of `b`.
 
-**R9 — Oracle tests.** If `git` is on `PATH` (check at runtime; `eprintln!` and return early otherwise): `hash-object` agrees with `git hash-object` on 30 generated files (empty, 1-byte, 55/56/63/64 byte, binary with NULs, 1 MB); a tree built from a fixed directory (a directory `a` plus files `a.b` and `a0`: their order differs with and without the trailing-`/` rule) has the same id as `git write-tree` over the same files; a commit with fixed env produces the same id as `git commit-tree`.
+**R9 — Oracle tests.** If `git` is on `PATH` (check at runtime; `eprintln!` and return early otherwise): `hash-object` agrees with `git hash-object --no-filters` (run in a directory outside any repo, or with `--no-filters`, so `.gitattributes`/autocrlf cannot rewrite the input) on 30 generated files (empty, 1-byte, 55/56/63/64 byte, binary with NULs, 1 MB); a tree built from a fixed directory (a directory `a` plus files `a.b` and `a0`: their order differs with and without the trailing-`/` rule) has the same id as `git write-tree` over the same files; a commit with fixed env produces the same id as `git commit-tree`.
 
 **R10 — Errors.** `enum Error` includes `Io { path: PathBuf, source: io::Error }`, `NotARepository`, `Corruption { file: PathBuf, reason: String }`, `BadRev(String)`, `AmbiguousRev(String, Vec<Hash>)`, `DirtyWorktree(Vec<PathBuf>)`, `AmbiguousMergeBase(Vec<Hash>)`, `InvalidRefName(String)`. `main` prints `gitlet: <message>` to stderr and exits **1** for user errors, **2** for corruption/I-O.
 
@@ -200,7 +200,7 @@ $ gitlet hash-object a.txt        # "hi\n" as a Git blob
 | M1 | `Hash` newtype + hex + SHA-1 | R1 table and chunking test; R2 parse errors; `hash-object` works |
 | M2 | Object trait; blob/tree/commit encode+decode | round-trip tests; hand-computed tiny tree matches `git hash-object -t tree` (via R9) |
 | M3 | Object store + error type with paths | atomic write, idempotent write, corrupted-object detection on read (hash re-verified) |
-| M4 | Index + `add` (files, dirs, non-UTF-8 names) | binary index round-trip; trailer checksum; Lab 3 file survives add→commit→checkout |
+| M4 | Index + `add` (files, dirs, non-UTF-8 names) | binary index round-trip; trailer checksum; Lab 3 file survives add→commit→checkout (Linux; on macOS test with in-memory names, see Lab 3) |
 | M5 | `commit`, refs, HEAD, `log`, `branch` | R4 validation tests; log order and root-commit message |
 | M6 | `checkout` with safety | refuses to overwrite modified files; detached HEAD works; removes files that vanish in target |
 | M7 | `diff` | R7 cases; output for a fixed pair matches `git diff --no-index` modulo header lines |
@@ -262,7 +262,7 @@ Parse arguments from `std::env::args_os()`, **not** `args()` — the latter pani
 - **E0382 use of moved value** when a `Hash`-sized thing is moved: `[u8; 20]` is `Copy`, but a newtype is not unless you derive `Copy`. If you forget, the compiler's complaint tells you precisely why newtypes lose traits.
 - **E0599 no method `as_bytes` found for `&OsStr`** — the unix extension trait is not in scope. Shape: `use std::os::unix::ffi::OsStrExt;`. Then ask: what would you do on Windows (`encode_wide`) and is it OK that this project is Unix-only? Document it.
 - **E0308 mismatched types `&Vec<u8>` vs `&[u8]`** when the mismatch sits *inside* a type constructor or a generic (`Option<&Vec<u8>>` where `Option<&[u8]>` is expected): deref coercion applies at coercion sites such as plain `&Vec<u8>` → `&[u8]` arguments, not inside `Option<_>`/generics. Shape: take `&[u8]` in signatures; convert with `.as_deref()` or `v.as_slice()`.
-- **E0505 cannot move out of `entries` because it is borrowed** while iterating the index and removing entries. Shape: collect keys first, or build the *new* map from the old in one pass.
+- **E0502 cannot borrow `entries` as mutable because it is also borrowed as immutable** while iterating the index and removing entries (E0505 is the sibling you get if you *move* the map while an iterator borrows it). Shape: collect keys first, or build the *new* map from the old in one pass.
 
 ### Hints
 
@@ -296,7 +296,7 @@ In `tests/cli.rs` create a unique temp dir, run `Command::new(env!("CARGO_BIN_EX
 
 - `cargo test` green: R1 vectors, chunked-update test, Hash parse/format round trips (including uppercase input, 39/41 chars, `g`-containing input), object encode/decode, store atomicity (leftover temp files are ignored and cleaned), index checksum corruption, merge-base DAGs (R8), diff cases (R7), and CLI tests for every command in R6.
 - **Determinism test:** two repos built by the same script with fixed env produce the same HEAD commit id, and rebuilding with files `add`ed in a different order produces the same id.
-- **Non-UTF-8 test:** a file named with bytes `caf\xe9.txt` survives `add`, `commit`, `checkout` to another branch and back, and appears byte-exact in `ls-tree`.
+- **Non-UTF-8 test:** (on filesystems that allow it: Linux yes, macOS/APFS **no**, where `File::create` fails with `EILSEQ`; skip cleanly there and cover the in-memory name path through unit tests of the tree/index encoders instead) a file named with bytes `caf\xe9.txt` survives `add`, `commit`, `checkout` to another branch and back, and appears byte-exact in `ls-tree`.
 - **Oracle tests (R9)** pass on a machine with `git` installed and skip cleanly otherwise.
 - **No panics on malformed input:** truncated/garbled object files, index files, HEAD, refs — fuzz 2 000 mutated files with an LCG and assert every outcome is `Ok` or a typed `Error`.
 - `cargo clippy --all-targets -- -D warnings` clean; any `unsafe` (there should be none) has `// SAFETY:`.

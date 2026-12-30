@@ -187,10 +187,10 @@ Session<Connected|LoggedIn> --close()--> Session<Disconnected>
 ```
 
 Failed transitions return the *old* session in the `Err` (so the caller keeps their handle; this is "linearity at work").
-**R10.** `Session<LoggedIn>::begin(&mut self) -> Tx<'_>`; `Tx::send(&mut self, &str)`; `Tx::commit(self) -> Receipt`; `Tx::rollback(self)` (both consume a type that has a `Drop` impl: how do you stop `commit` from also sending `ROLLBACK`, given what Lab D taught you about moving out of `Drop` types?). `Tx` is `#[must_use = "dropping a transaction rolls it back"]`; dropping an uncommitted `Tx` rolls back (sends `ROLLBACK`). While a `Tx` is alive the session is mutably borrowed, so `logout()`/`close()` do not compile (E0505/E0499, document which).
+**R10.** `Session<LoggedIn>::begin(&mut self) -> Tx<'_>`; `Tx::send(&mut self, &str)`; `Tx::commit(self) -> Receipt` (give `Receipt` a pub getter such as `.statements()`: if it is `#[non_exhaustive]` downstream tests cannot build or read it by literal); `Tx::rollback(self)` (both consume a type that has a `Drop` impl: how do you stop `commit` from also sending `ROLLBACK`, given what Lab D taught you about moving out of `Drop` types?). `Tx` is `#[must_use = "dropping a transaction rolls it back"]`; dropping an uncommitted `Tx` rolls back (sends `ROLLBACK`). While a `Tx` is alive the session is mutably borrowed, so `logout()`/`close()` do not compile (E0505 when they take `self` by value as in R9; a second `begin()` is E0499. Check which you get and why).
 **R11.** `ClientBuilder<H, P>` (`H`, `P` ∈ `{Missing, Host(String)}`-style data-carrying markers) with `host()`, `port()`, optional `timeout()`, and `build()` **only on `ClientBuilder<Host, Port>`**. `size_of::<ClientBuilder<Missing, Missing>>()` is smaller than `<Host, Port>`; print both.
-**R12.** `Error`, `Receipt` and `Credentials` are `#[non_exhaustive]` where it makes sense; `Session<S>: Debug` prints the state name via an associated const.
-**R13.** `DynSession` (enum of the three typed sessions with *runtime* checks returning `Err(StateError { expected, actual })`) and `From<Session<S>> for DynSession`, plus `TryFrom<DynSession> for Session<S>`. A test proves: whatever sequence of ops a fuzz loop (hand-written xorshift) throws at `DynSession`, the typed API's invariants hold.
+**R12.** `Error`, `Receipt` and `Credentials` are `#[non_exhaustive]` where it makes sense (a `#[non_exhaustive]` struct cannot be built with a literal even from your own `tests/` directory and doctests, which are downstream crates: E0639, so give `Credentials` a constructor); `Session<S>: Debug` prints the state name via an associated const.
+**R13.** `DynSession` (enum of the three typed sessions with *runtime* checks returning `Err(StateError { expected, actual })`) and `From<Session<S>> for DynSession`, plus `TryFrom<DynSession> for Session<S>` (a single `impl<S: State>` cannot `match` on `S` by itself: either write one impl per state with a macro, or give the sealed `State` trait hidden helper methods. Both work on stable; `TryFrom` should hand the `DynSession` back in its `Err`). A test proves: whatever sequence of ops a fuzz loop (hand-written xorshift) throws at `DynSession`, the typed API's invariants hold.
 
 ## Milestones
 
@@ -213,7 +213,7 @@ mod sealed { pub trait Sealed {} }
 pub trait Exp: sealed::Sealed { const VALUE: i8; }
 pub struct Nn2; pub struct Nn1; pub struct Z; pub struct P1; pub struct P2;
 pub trait Plus<R>: Exp { type Out: Exp; }          // NB: no `R: Exp` bound here, or every `Mul` impl must repeat it (try it: E0277)
-pub trait Neg: Exp { type Out: Exp; }
+pub trait Neg: Exp { type Out: Exp; }             // NB: clashes with `std::ops::Neg` (R3 needs both): `use std::ops::Neg` and a glob import of `exp::*` give E0659 ambiguity; import by path or alias one of them
 pub trait Half: Exp { type Out: Exp; }            // only even exponents implement it
 // src/quantity.rs
 pub struct Quantity<L, M, T> { value: f64, _dim: PhantomData<fn() -> (L, M, T)> }
@@ -255,7 +255,7 @@ pub trait Online: State {}     // sealed marker: Connected and LoggedIn
 
 ### Experiment: seal it, then attack it (M6)
 
-In `src/lib.rs` define `mod private { pub trait Sealed {} } pub trait State: private::Sealed {}` and implement it for your three states. In a `compile_fail` doctest (which is compiled as a *separate crate*) try, one per block: (1) `struct Mine; impl unitsafe::State for Mine {}` (observed: **E0277**, `Mine: private::Sealed` not satisfied); (2) `impl unitsafe::private::Sealed for Mine {}` (observed: **E0603**, module `private` is private); (3) construct a `#[non_exhaustive]` struct literal (**E0639**); (4) exhaustively `match` a `#[non_exhaustive]` enum (**E0004**). Pin each doctest to its code: ```` ```compile_fail,E0277 ````. Then answer: why must the module be *private* but the trait `pub`? What if the trait were `pub(crate)`? (Hint: private-in-public rules: try it, and read the lint/error.)
+In `src/lib.rs` define `mod private { pub trait Sealed {} } pub trait State: private::Sealed {}` and implement it for your three states. In a `compile_fail` doctest (which is compiled as a *separate crate*) try, one per block: (1) `struct Mine; impl unitsafe::State for Mine { const NAME: &'static str = "mine"; }` (observed: **E0277**, `Mine: private::Sealed` not satisfied; if you leave `NAME` out you get an extra **E0046** and the snippet no longer isolates the seal); (2) `impl unitsafe::private::Sealed for Mine {}` (observed: **E0603**, module `private` is private); (3) construct a `#[non_exhaustive]` struct literal (**E0639**); (4) exhaustively `match` a `#[non_exhaustive]` enum (**E0004**). Pin each doctest to its code: ```` ```compile_fail,E0277 ````. Then answer: why must the module be *private* but the trait `pub`? What if the trait were `pub(crate)`? (Hint: private-in-public rules: try it, and read the lint/error. Observed on 1.101: it still compiles, with a `private_bounds` *warning* "trait `Sealed` is more private than the item `State`", not an error. So what does the warning protect, and why is the private-*module* form warning-free?)
 
 ### Hints
 

@@ -154,7 +154,7 @@ fn main() {
 
 **R1 — Codec types.**
 ```rust
-pub struct Message { pub header: Header, pub questions: Vec<Question>, pub answers: Vec<Record>, pub authority: Vec<Record>, pub additional: Vec<Record> }
+pub struct Message { pub header: Header, pub questions: Vec<Question>, pub answers: Vec<Record>, pub authority: Vec<Record>, pub additional: Vec<Record>, pub trailing: usize }  // trailing = ignored bytes after the last record (R2); 0 for built messages
 pub struct Header { pub id: u16, pub flags: Flags }          // section counts are derived, never stored
 pub struct Flags(u16);  // methods: qr(), opcode() -> Result<Opcode, _>, aa(), tc(), rd(), ra(), rcode() -> Rcode, and builders
 pub struct Question { pub name: Name, pub rtype: RecordType, pub class: Class }
@@ -162,13 +162,13 @@ pub struct Record { pub name: Name, pub class: Class, pub ttl: u32, pub data: RD
 #[non_exhaustive] pub enum RecordType { A, Ns, Cname, Mx, Txt, Aaaa, Unknown(u16) }
 #[non_exhaustive] pub enum RData { A(Ipv4Addr), Aaaa(Ipv6Addr), Cname(Name), Ns(Name), Mx { preference: u16, exchange: Name }, Txt(Vec<Vec<u8>>), Unknown { rtype: u16, data: Vec<u8> } }
 ```
-`Name` is a validated sequence of labels (≤ 63 bytes each, ≤ 255 bytes total in wire form), compares and hashes ASCII-case-insensitively, displays as `www.example.com.` with escapes for non-printable bytes (`\032`) and dots inside labels (`\.`), and parses from text.
+`Name` is a validated sequence of labels (≤ 63 bytes each, ≤ 255 bytes total in wire form, *including* the length bytes and the final root `00`: three 63-byte labels plus one 61-byte label is the longest legal name), compares and hashes ASCII-case-insensitively, displays as `www.example.com.` with escapes for non-printable bytes (`\032`) and dots inside labels (`\.`), and parses from text.
 
-**R2 — Decoding.** `Message::decode(bytes: &[u8]) -> Result<Message, DecodeError>`. Supports compression pointers in *any* name field, including inside `CNAME`, `NS` and `MX` rdata. `rdlength` is authoritative: decoding an `RData` that consumes more or fewer bytes than `rdlength` is `DecodeError::RdataLength`. Unknown types are preserved as `RData::Unknown`. Trailing garbage after the last record is **accepted** (document why) but counted in a `Message::trailing` field you can assert on.
+**R2 — Decoding.** `Message::decode(bytes: &[u8]) -> Result<Message, DecodeError>`. Supports compression pointers in *any* name field, including inside `CNAME`, `NS` and `MX` rdata. `rdlength` is authoritative: decoding an `RData` that consumes more or fewer bytes than `rdlength` is `DecodeError::RdataLength`. Unknown types are preserved as `RData::Unknown`. A truncated `RData` (an `A` with `rdlength` 3, a name or TXT string that runs past the end of its `rdlength` window) is `RdataLength`, but an `rdlength` that runs past the end of the *packet* is `Short`. Trailing garbage after the last record is **accepted** (document why) but counted in the `Message::trailing` field so you can assert on it.
 
-**R3 — Pointer safety.** A pointer must point strictly *before* the offset the previous hop came from (for the first hop: before the start of the name currently being read), so the "ceiling" only ever moves down; at most 128 pointer hops per name; total expanded name ≤ 255 bytes. Reserved label types (`0b01…`, `0b10…` in the top two bits) are `DecodeError::BadLabelType`. Each violation has its own error variant and a test with a hand-built packet: self-pointer, forward pointer, two-pointer cycle, pointer into the header, pointer past the end, 64-byte label, 256-byte name.
+**R3 — Pointer safety.** A pointer must point strictly *before* the offset the previous hop came from (for the first hop: before the start of the name currently being read), so the "ceiling" only ever moves down; at most 128 pointer hops per name; total expanded name ≤ 255 bytes. A pointer target must also be at least 12 (never into the header). Reserved label types (`0b01…`, `0b10…` in the top two bits) are `DecodeError::BadLabelType`; note that a length byte of 64 is `0x40`, so a "64-byte label" can never reach a separate `LabelTooLong` while *decoding* (that error belongs to `Name` construction and `encode`). Write a test with a hand-built packet for each of: self-pointer, forward pointer, two-pointer cycle, pointer into the header, pointer past the end, 64-byte label, 256-byte name, and 129 hops. Decide which violations share a variant: with the strictly-backward rule a self-pointer, a cycle and a pointer past the end are all "target is not below the ceiling" and will naturally be one variant, so what you are testing is that each *packet* is rejected for the right reason. The hop cap needs a packet where every hop is legally backward: a chain of 129 pointers, each aimed at the previous one. It cannot sit inline in the name being read, so hide the chain inside an earlier record's (unknown-type) rdata and have a later record's name point at its end.
 
-**R4 — Encoding.** `Message::encode(&self) -> Result<Vec<u8>, EncodeError>` with name compression: a suffix that was written before at an offset < 0x4000 is replaced with a pointer. Round trip: `decode(encode(m)) == m` for 5 000 LCG-generated messages (R9). `encode` with `compress = false` (via `EncodeOptions`) writes every name in full. Errors: label too long, name too long, TXT string > 255 bytes, counts > 65 535.
+**R4 — Encoding.** `Message::encode(&self) -> Result<Vec<u8>, EncodeError>` with name compression: a suffix that was written before at an offset < 0x4000 is replaced with a pointer. Round trip: `decode(encode(m)) == m` for 5 000 LCG-generated messages (R9). Generators must produce only values the decoder would return (canonical): no `RData::Unknown { rtype: 1, .. }` for a type you decode as `A`, no `RecordType::Unknown(1)`, no empty labels. `encode` with `compress = false` (via `EncodeOptions`) writes every name in full. Errors: label too long, name too long, TXT string > 255 bytes, counts > 65 535.
 
 **R5 — Golden bytes.** The query for `example.com` type `A`, id `0x1234`, RD set encodes to exactly these 29 bytes, and decodes back:
 ```text
@@ -179,7 +179,7 @@ Add a hand-written *response* golden (answer name as pointer `c0 0c`, type A, cl
 **R6 — UDP resolver.** `Resolver::new(server: SocketAddr)` with `timeout(Duration)` (total per attempt, default 2 s), `retries(u32)` (default 2), `tcp_fallback(bool)` (default true). `Resolver::query(&self, name, rtype) -> Result<Message, ResolveError>`:
 1. bind a UDP socket on the unspecified address of the *server's family*, `connect` it to the server, set the read/write timeouts, send, `recv` into a 512-byte buffer.
 2. Responses whose id or question does not match are *ignored* (the wait continues until the attempt's deadline, computed once from an `Instant`, not restarted per `recv`).
-3. Timeout → next attempt, with the id regenerated.
+3. Timeout → next attempt, with the id regenerated. `retries(n)` means *n further* attempts, so the default makes 3 attempts in total and a total failure is `Timeout { attempts: 3 }`. A connected UDP socket whose peer port is closed reports `ConnectionRefused` from `recv` (observed on macOS); that is an `Io` error, not a timeout.
 4. If the response has TC=1 and fallback is enabled, repeat over TCP: `connect_timeout`, 2-byte big-endian length prefix on both directions, `read_exact` for the reply.
 5. Errors: `Timeout { attempts }`, `Io(io::Error)`, `Decode(DecodeError)`, `ServerFailure(Rcode)` for rcodes other than `NoError`/`NxDomain` (NXDOMAIN is returned as `Ok(message)` — explain why in docs).
 
@@ -189,7 +189,7 @@ Add a hand-written *response* golden (answer name as pointer `c0 0c`, type A, cl
 
 **R9 — Robustness tests with an LCG.** (a) Mutation fuzz: take 6 valid messages (queries, responses with compression, MX, TXT, AAAA, unknown type), apply 100 000 random mutations (bit flips, byte overwrites, truncation, insertion, duplicating a slice, replacing a length byte with `0xFF`) and assert `Message::decode` returns without panic and within a time budget; (b) truncation sweep: every proper prefix of each message is `Err`; (c) 20 000 purely random byte strings of random lengths 0..600; (d) generation-based round trips (R4). Decode must also finish within 1 ms on any 512-byte input in release mode (guards against quadratic pointer chains).
 
-**R10 — CLI.** `dnsq [@server[:port]] <name> [A|AAAA|MX|TXT|CNAME|NS|TYPEnnn] [+tcp] [+norecurse] [+short]`, `dig`-like output:
+**R10 — CLI.** (with no `@server`, use a default you document, for example the first `nameserver` in `/etc/resolv.conf` or `1.1.1.1`; tests always pass `@`.) `dnsq [@server[:port]] <name> [A|AAAA|MX|TXT|CNAME|NS|TYPEnnn] [+tcp] [+norecurse] [+short]`, `dig`-like output:
 ```text
 $ dnsq @127.0.0.1:5353 example.com MX
 ;; opcode: QUERY, status: NOERROR, id: 4660, flags: qr rd ra; QUERY: 1, ANSWER: 1
@@ -234,7 +234,7 @@ Exit code 0 on success, 1 for resolution errors, 2 for usage errors.
 
 ```text
 src/lib.rs        #![forbid(unsafe_code)]; pub use …
-src/reader.rs     pub(crate) struct Reader<'a> { buf: &'a [u8], pos: usize }
+src/reader.rs     pub(crate) struct Reader<'a> { packet: &'a [u8], pos: usize, end: usize }  // see Hint 2
 src/name.rs       pub struct Name;  impl FromStr, Display, PartialEq, Eq, Hash
 src/wire.rs       Header, Flags, Opcode, Rcode, RecordType, Class
 src/decode.rs     impl Message { pub fn decode(&[u8]) -> Result<Message, DecodeError> }
@@ -297,7 +297,7 @@ You cannot build an `Instant` from a number, but you *can* take one real `Instan
 </details>
 
 <details><summary>Hint 6 (shape): the test server</summary>
-One thread blocks in `recv_from` with a short read timeout and checks an `AtomicBool` stop flag each wake-up; `Drop` sets the flag and `join`s. For the shared port, bind UDP to `127.0.0.1:0`, read `local_addr()`, then bind TCP to that same port; if that fails (port taken), retry with a new UDP port a few times. Memory ordering for the stop flag: is `Relaxed` enough here, and why?
+One thread blocks in `recv_from` with a short read timeout and checks an `AtomicBool` stop flag each wake-up; `Drop` sets the flag and `join`s. `TcpListener::accept` has no timeout, so the TCP thread must use `set_nonblocking(true)` and poll (a short sleep on `WouldBlock` is fine in the *server*), otherwise `Drop` hangs in `join`. For the shared port, bind UDP to `127.0.0.1:0`, read `local_addr()`, then bind TCP to that same port; if that fails (port taken), retry with a new UDP port a few times. Memory ordering for the stop flag: is `Relaxed` enough here, and why?
 </details>
 
 ---
@@ -308,7 +308,7 @@ One thread blocks in `recv_from` with a short read timeout and checks an `Atomic
 - `cargo clippy --all-targets -- -D warnings` clean **and** the restriction lints in rule 1 pass for `decode.rs`/`reader.rs`.
 - **No panics:** the R9 harness runs under `std::panic::catch_unwind` per input and reports the offending bytes; zero reports. Run the pure codec tests once under Miri if you have it installed, and record whether it found anything (with `forbid(unsafe_code)` it should not; say why you ran it anyway).
 - **Allocation bound test:** decoding a 512-byte hostile packet allocates at most `O(packet length)` bytes (count with a wrapper `GlobalAlloc`), independent of header counts.
-- **Compression test:** a response with 20 answers sharing a suffix encodes ≥ 40% smaller with compression than without; decoding both yields equal `Message`s.
+- **Compression test:** a response with 20 answers sharing a suffix encodes ≥ 40% smaller with compression than without (use 20 answers with the *same* owner name, e.g. `www.example.com`; that measures about 46%. Twenty *distinct* `hostN.example.com` owners only reach about 31%, because each still spells its own first label); decoding both yields equal `Message`s.
 - **Cache tests with `ManualClock`:** miss → hit → TTL-reduced hit → expiry → miss; two names differing only in case share an entry; TTL 0 and TTL `0x8000_0000` are not cached; `max_ttl` cap works.
 - **Loopback tests:** dropped first query + retry; wrong-id packet ignored; TC=1 → TCP fallback with a >512-byte answer; timeout error reports the attempt count; server stops and joins on drop (assert via a thread counter).
 - Optional manual check against a real resolver (`dnsq @1.1.1.1 example.com A`) shown in `DESIGN.md`.

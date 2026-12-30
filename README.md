@@ -238,3 +238,7 @@ Rust stable, **edition 2024** (set at the workspace level). Optional tools used 
 `cargo-watch`, Miri (`rustup +nightly component add miri`, modules 08 and 11), `samply` or
 `cargo-flamegraph` (module 13). The exercises need no crates.io dependencies. The lessons mention crates
 (`thiserror`, `anyhow`, `rayon`, `tokio`, `criterion`) where they matter in real code.
+
+## License
+
+[MIT](LICENSE).

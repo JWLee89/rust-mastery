@@ -191,30 +191,30 @@ pub enum Phase { Map, Reduce }
 
 ### Demo jobs (binary `mr`)
 
-* **R7 (word count).** `mr wc FILE...`: tokens = maximal runs of alphanumeric chars, lowercased (Unicode-aware via `char::to_lowercase`), top-N by count (ties by word). Map emits `(word, 1)`. Provide a **combiner** variant in which each mapper pre-aggregates into a local `HashMap<String, u64>` before shuffling; both variants must produce identical output.
+* **R7 (word count).** `mr wc FILE...`: **a corpus file holds one document per line**; the engine's input items are the lines of all files, in order (so one big file still parallelises), and a document id is its 0-based line number across the files. Tokens = maximal runs of alphanumeric chars, lowercased (Unicode-aware via `char::to_lowercase`), top-N by count (ties by word). Map emits `(word, 1)`. Provide a **combiner** variant in which each mapper pre-aggregates into a local `HashMap<String, u64>` before shuffling; both variants must produce identical output. A per-item `map` cannot pre-aggregate across items, so the combiner needs an extra hook you design (e.g. `run_combined(.., combine: &C)` with `C: Fn(&K, Vec<V>) -> V + Sync` applied to each mapper's whole chunk output before bucketing); note that `reduce` then receives already-combined values, which is only valid for associative/commutative reduces.
 * **R8 (inverted index).** `mr index FILE...`: `word -> sorted, deduplicated list of document ids`; `mr index --query "rust AND borrow"` supports `AND`/`OR`/`NOT` with set operations on *sorted slices* that you implement (merge-style, `O(n+m)`).
-* **R9 (corpus).** `mr gen --docs 2000 --words 5000 --seed 7 > corpus.txt` generates a reproducible synthetic corpus: vocabulary of 50,000 words with a Zipf-like skew from a hand-written LCG. All benchmarks use it (real text may be used additionally).
+* **R9 (corpus).** `mr gen --docs 2000 --words 5000 --seed 7 > corpus.txt` generates a reproducible synthetic corpus: vocabulary of 50,000 words (synthetic tokens such as `w1`, `w4711`, not English) with a Zipf-like skew from a hand-written LCG, one document per line. All benchmarks use it (real text may be used additionally).
 
 ### Variants
 
 * **R10 (contended baseline).** `run_shared`: all mappers insert into one `Mutex<HashMap<K, Vec<V>>>`. Must be correct; exists to be measured.
-* **R11 (thread pool).** `ThreadPool::new(n)`, `execute<F: FnOnce() + Send + 'static>(&self, f: F)`, `Drop` waits for queued jobs and joins workers. Implementation: `Mutex<State { queue: VecDeque<Task>, shutting_down: bool }>` + `Condvar`. **No work stealing** (one shared queue). Provide `run_pooled` that executes a job on the pool: here the input must be owned (`Arc<Vec<I>>` or `Vec<I>` chunks moved into tasks), contrast with the scoped version.
-* **R12 (pipeline).** `run_pipeline`: stages = *reader/splitter* -> N mappers -> shuffler -> M reducers, connected by `sync_channel(cap)`. Documents stream through; memory use is bounded by `cap`, independent of corpus size. Provide a test that a 1 GB *virtual* corpus (a generator iterator) runs in bounded memory (assert on queue depth counters, not RSS).
+* **R11 (thread pool).** `ThreadPool::new(n)`, `execute<F: FnOnce() + Send + 'static>(&self, f: F)`, `Drop` waits for queued jobs and joins workers. Implementation: `Mutex<State { queue: VecDeque<Task>, shutting_down: bool }>` + `Condvar`. **No work stealing** (one shared queue). Provide `run_pooled` that executes a job on the pool: here the input must be owned (`Arc<Vec<I>>` or `Vec<I>` chunks moved into tasks), and the `Job` closures must be `'static` too (share them as `Arc<Job<M, R>>`; `M`/`R` may not borrow locals). Since `execute` returns `()`, results come back through a channel you create per call. Contrast with the scoped version.
+* **R12 (pipeline).** `run_pipeline`: stages = *reader/splitter* -> N mappers -> shuffler -> M reducers, connected by `sync_channel(cap)`. Documents stream through; the **queues** are bounded by `cap`, independent of corpus size (reducer-side grouping state is not: `reduce` takes all values of a key, so reducers hold O(distinct keys + values) unless you add a combiner/fold; say so in `DESIGN.md`). The N mappers must share one input: `Receiver` is `!Sync`, so use `Mutex<Receiver<I>>` (scoped, by reference) or one channel per mapper with round-robin sends. Provide a test that a 1 GB *virtual* corpus (a generator iterator) runs in bounded memory (assert on queue depth counters, not RSS).
 * **R13 (progress).** `AtomicUsize` counters `records_mapped`, `pairs_emitted`, `keys_reduced` updated by workers; a monitor thread (inside the same `scope`) prints `mapped 63% (1260/2000)` every ~100 ms and stops promptly when the job finishes (no waiting for a full interval).
-* **R14 (measurements).** `mr bench` prints, for threads in `{1, 2, 4, ..., available_parallelism}`: wall time, speed-up S, efficiency S/N, and the **estimated serial fraction** `s = (1/S - 1/N) / (1 - 1/N)` (Amdahl). Do it for: scoped v1, contended baseline, combiner, pool, pipeline. Run each 5 times, report the *median*.
+* **R14 (measurements).** `mr bench` prints, for threads in `{1, 2, 4, ..., available_parallelism}`: wall time, speed-up S, efficiency S/N, and the **estimated serial fraction** `s = (1/S - 1/N) / (1 - 1/N)` (Amdahl; undefined at N = 1, so print `-` there; it exceeds 1 when a variant is *slower* than its own 1-thread run, which the shared-mutex variant will be; include `available_parallelism` itself even if it is not a power of two; on Apple Silicon it counts efficiency cores, so S saturates well below N). Do it for: scoped v1, contended baseline, combiner, pool, pipeline. Run each 5 times, report the *median*.
 
 ### Example session
 
 ```text
 $ mr gen --docs 2000 --words 5000 --seed 7 > corpus.txt
-$ mr wc corpus.txt --top 3 --mappers 8 --reducers 8      # counts illustrative
-the     48123
-of      27911
-and     26004
+$ mr wc corpus.txt --top 3 --mappers 8 --reducers 8      # words/counts illustrative (synthetic vocabulary)
+w1      48123
+w2      27911
+w3      26004
 $ mr bench corpus.txt
 threads  scoped   shared-mutex  combiner  pool    pipeline
 1        812ms    830ms         790ms     845ms   880ms
-8        131ms    402ms         118ms     160ms   142ms        (illustrative numbers)
+8        131ms    402ms         118ms     160ms   142ms        (illustrative numbers; on a real run the shared-mutex column may be *slower* than at 1 thread)
 ```
 
 ## Milestones
@@ -244,7 +244,7 @@ threads  scoped   shared-mutex  combiner  pool    pipeline
 ### Suggested layout (signatures only)
 
 ```text
-src/lib.rs        pub mod engine; pub mod pool; pub mod pipeline; pub mod jobs; pub mod gen; pub mod stats;
+src/lib.rs        pub mod engine; pub mod pool; pub mod pipeline; pub mod jobs; pub mod corpus; pub mod stats;   // not `gen`: it is a reserved keyword in edition 2024 (`r#gen` works but is ugly)
 src/engine.rs     pub fn run<..>(&self, input: &[I], job: &Job<M, R>) -> Result<Vec<(K, O)>, JobError>;
                   fn chunk_bounds(len: usize, parts: usize) -> Vec<std::ops::Range<usize>>;
                   fn bucket_of<K: Hash>(k: &K, reducers: usize) -> usize;      // stable hasher
@@ -312,12 +312,12 @@ A shuffler that waits for *all* mapper output before forwarding defeats the boun
 * `cargo test` green in debug **and** `--release`; `cargo clippy --all-targets -- -D warnings`; `cargo fmt --check`.
 * **Correctness:** an oracle test compares `Engine::run` against a sequential `HashMap`-based word count on 100 random corpora x mappers in `1..=16` x reducers in `1..=16` (hand-written LCG, seeds printed on failure).
 * **Combiner equivalence:** with and without combiner produce identical results; pair counts after shuffle are printed and the combiner version is strictly smaller on the Zipf corpus.
-* **Edge cases (named tests):** empty input; one item; `mappers > items`; `reducers = 1`; keys that all hash to one bucket (craft a `K` with a constant `Hash`); one huge document and many tiny ones; Unicode text with `ß`, `İ`, combining accents (document what you do about case-folding); a panicking `map` and a panicking `reduce`.
+* **Edge cases (named tests):** empty input; one item; `mappers > items`; `reducers = 1`; keys that all hash to one bucket (craft a `K` with a constant `Hash`); one huge document and many tiny ones; Unicode text with `ß`, `İ`, combining accents (document what you do about case-folding; note that a combining mark such as U+0301 is not alphanumeric, so `e\u{301}` tokenizes as `e`, and `İ`.to_lowercase() is two chars); a panicking `map` and a panicking `reduce`.
 * **Panic test:** after `Err(WorkerPanicked)` the process has no leftover threads (count with a Drop-guard counter around worker bodies); the panicking job does not poison later jobs run on the same `Engine`.
 * **Pool tests:** 10,000 tasks each increment an `AtomicUsize` once; `drop(pool)` returns only after all ran; 1,000 create/drop cycles don't leak threads; a task that panics does not reduce the live-worker count (or does, and you handled it: assert your documented choice).
-* **Pipeline tests:** `cap in {0, 1, 8}` all finish on a corpus smaller than and larger than total capacity; a stage sets a max-queue-depth gauge that never exceeds `cap + stages`.
+* **Pipeline tests:** `cap in {0, 1, 8}` all finish on a corpus smaller than and larger than total capacity; each channel has a max-depth gauge (increment just *before* `send`, decrement just *after* `recv`) whose maximum stays within `cap + (producers + consumers on that channel)`; derive the exact bound for your wiring, and note that a gauge shared by several channels (e.g. one per reducer) multiplies it.
 * **No data races:** a Miri run of the engine on a tiny corpus (`cargo +nightly miri test -- tiny`) passes; set `mappers` to 4.
-* **Benchmark deliverable:** `RESULTS.md` with the machine (core count, `available_parallelism`), five-run medians, the Amdahl serial-fraction estimate per variant, one chart or ASCII plot, and a one-paragraph interpretation for **each** of: why the shared-mutex variant scales badly, why the combiner wins, why the pool loses to scoped threads, and which phase limits speed-up.
+* **Benchmark deliverable:** `RESULTS.md` with the machine (core count, `available_parallelism`), five-run medians, the Amdahl serial-fraction estimate per variant, one chart or ASCII plot, and a one-paragraph interpretation for **each** of: why the shared-mutex variant scales badly, how the combiner compares to plain scoped (it clearly wins at 1-2 threads on the 50,000-word corpus, but on a many-core machine the gap can vanish or flip, so explain what you measured), how pool and pipeline compare to scoped (they are expected to be close; report and explain the sign of the difference rather than assuming the pool loses), and which phase limits speed-up.
 * **Allocation check:** a counting `#[global_allocator]` wrapper (this needs an `unsafe impl GlobalAlloc`, which is permitted *only in a test/bench binary*, with a `SAFETY` comment) reports allocations per input word for the plain, combiner and `&str`-borrowing variants.
 
 ## Reflection

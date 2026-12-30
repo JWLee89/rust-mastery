@@ -147,7 +147,7 @@ fn main() {
 
 **R2 — Lexing.** Words are sequences of segments. Single quotes: everything literal. Double quotes: literal except `$` expansion and the escapes `\\`, `\"`, `\$`, `` \` `` (no backtick substitution in v1: a backtick is literal). Unquoted: backslash escapes the next char (and `\<newline>` is a line continuation); `#` at the start of a word begins a comment to end of line. Operators: `|`, `||`, `&`, `&&`, `;`, `<`, `>`, `>>`, and fd-prefixed `2>`, `2>>`, and `2>&1`. Newline separates commands like `;`. Unterminated quote, trailing `\`, trailing `|`/`&&`/`||` yield `ParseError::Incomplete` (so the REPL can ask for another line with a `> ` prompt); other malformed input yields `ParseError::Syntax { pos, msg }`.
 
-**R3 — Expansion.** After parsing: `$NAME`, `${NAME}`, `$?`, `$$`, `$0`; `~` and `~/path` at the start of an *unquoted* word expand to `$HOME`. **Unquoted** expansion results are split on runs of spaces/tabs/newlines (so `X="a b"; echo $X` passes two arguments); **quoted** results are not (`"$X"` passes one). An unquoted expansion that yields nothing contributes *no* word, but `""` contributes one empty word. No globbing in v1 (stretch).
+**R3 — Expansion.** After parsing: `$NAME`, `${NAME}`, `$?`, `$$`, `$0` (the script path, or `sshell` for `-c`/stdin); `~` and `~/path` at the start of an *unquoted* word expand to `$HOME`. **Unquoted** expansion results are split on runs of spaces/tabs/newlines (so `X="a b"; echo $X` passes two arguments); **quoted** results are not (`"$X"` passes one). An unquoted expansion that yields nothing contributes *no* word, but `""` contributes one empty word. No globbing in v1 (stretch).
 
 **R4 — Grammar and AST.**
 ```text
@@ -156,16 +156,17 @@ andor   := pipeline ( ('&&' | '||') pipeline )*          # left associative, equ
 pipeline:= command ( '|' command )*
 command := (WORD | redirect)+   |  (assignment)+ [command]
 ```
+The grammar above is the skeleton; scripts also need these details, which it does not show: blank lines and leading newlines are ignored; newlines (and extra blank lines) are allowed after `&&`, `||` and `|` (that is what makes a trailing operator `Incomplete` rather than an error); a `;` with nothing before it (`a;;b`, a line starting with `;`) is a `Syntax` error.
 `NAME=value` words before the command name set variables for that command only (and with no command, set shell variables).
 
 **R5 — Execution semantics.**
 1. `a && b` runs `b` only if `$?` is 0; `a || b` only if non-zero; `;` is unconditional. `$?` after a pipeline is the status of its **last** command.
 2. A pipeline's stages are spawned left to right, each stdout connected to the next stdin; the shell waits for **all** stages.
-3. Redirections are applied **in order, left to right**, after pipe connection (so `echo hi > f | cat` leaves `cat` with empty input and creates `f`). `>` truncates (creating with mode `0666 & !umask`), `>>` appends, `<` reads; a missing/unreadable file aborts that command with status 1 and a message naming the file, without spawning it.
+3. Redirections are applied **in order, left to right**, after pipe connection (so `echo hi > f | cat` leaves `cat` with empty input and creates `f`). `>` truncates (creating with mode `0666 & !umask`), `>>` appends, `<` reads; a missing/unreadable file aborts that command with status 1 and a message naming the file, without spawning it. Relative redirect targets are resolved against the **shell's** cwd (see R6: the cwd lives in `ShellState`, so do not rely on the process-wide cwd).
 4. `$?` values: exit code; `128 + n` if killed by signal `n`; **127** if the program is not found; **126** if found but not executable.
 5. Environment of children: the exported variables only (`export NAME=value`, `export NAME`, `unset NAME`).
 
-**R6 — Builtins.** `cd [dir]` (no arg → `$HOME`; `cd -` → `$OLDPWD`, prints the new directory; updates `PWD`/`OLDPWD`), `pwd`, `echo [-n] args…`, `exit [n]`, `export`, `unset`, `history` (numbered list of the lines entered this session, in-memory), `jobs`, `wait [id]`, `true`, `false`. Builtins implement one trait and receive their input/output streams as parameters, never `println!`. A builtin that is the **only** command of a pipeline runs in the shell and may mutate shell state. A builtin that is **one stage of a multi-stage pipeline** runs against a *copy* of the shell state (so `cd /tmp | cat` does not change the directory), with its stdout connected to the next stage via `std::io::pipe()`. `echo` with a closed downstream (`echo hi | true`) must not panic or hang (what does writing to a pipe with no reader return in Rust?).
+**R6 — Builtins.** `cd [dir]` (no arg → `$HOME`; `cd -` → `$OLDPWD`, prints the new directory; updates `PWD`/`OLDPWD`; keep the *logical* path you were given, joined and normalised, rather than `fs::canonicalize`: on macOS `/tmp` is a symlink to `/private/tmp`, so a canonicalising `cd /tmp; pwd` prints `/private/tmp` while `sh` prints `/tmp`), `pwd`, `echo [-n] args…`, `exit [n]`, `export`, `unset`, `history` (numbered list of the lines entered this session, in-memory), `jobs`, `wait [id]`, `true`, `false`. Builtins implement one trait and receive their input/output streams as parameters, never `println!`. A builtin that is the **only** command of a pipeline runs in the shell and may mutate shell state. The shell's cwd is a field of `ShellState` (applied to children with `Command::current_dir`), **not** the process-wide `std::env::set_current_dir`: a stage-local state copy cannot isolate a process-global. A builtin that is **one stage of a multi-stage pipeline** runs against a *copy* of the shell state (so `cd /tmp | cat` does not change the directory), with its stdout connected to the next stage via `std::io::pipe()`. `echo` with a closed downstream (`echo hi | true`) must not panic or hang (what does writing to a pipe with no reader return in Rust?).
 
 **R7 — Background jobs.** `cmd &` (or a whole `a | b &`) spawns without waiting, records a job `{id, pids, command text}`, prints `[1] <pid>` **only in interactive mode**; finished jobs are reaped (`try_wait`) before each prompt and by `wait`/`jobs`; interactive mode prints `[1]+  Done   cmd`. At shell exit, children are not killed (document the choice). No zombies: a test starts `sleep 0.1 &`, calls `wait`, and verifies with `ps -o stat= -p <pid>` that the process is gone.
 
@@ -173,7 +174,7 @@ command := (WORD | redirect)+   |  (assignment)+ [command]
 
 **R9 — History/REPL.** The REPL reads a line, appends continuation lines while the parser says `Incomplete`, records the *complete* text in history, runs it, and loops. EOF (Ctrl-D) exits with the last status. `history` prints `    1  cmd` lines.
 
-**R10 — Testability.** The core is `Shell<'io> { state: ShellState, out: &'io mut dyn Write, err: &'io mut dyn Write }` (or equivalent) with `run_line(&mut self, &str) -> Status`, so unit tests run lines against in-memory buffers; but **external commands** write to the real fds (they are real processes), so integration tests drive the *binary* and capture its stdout/stderr.
+**R10 — Testability.** The core is `Shell<'io> { state: ShellState, out: &'io mut dyn Write, err: &'io mut dyn Write }` (or equivalent) with `run_line(&mut self, &str) -> Status`, so unit tests run lines against in-memory buffers (builtins write to `out`/`err`; flush them before spawning an external command, or `echo a; /bin/echo b` can print out of order when `out` is buffered); but **external commands** write to the real fds (they are real processes), so integration tests drive the *binary* and capture its stdout/stderr.
 
 **Example session**
 ```text
@@ -188,6 +189,7 @@ sshell: nosuchcmd: command not found
 127
 recovered
 ```
+*Portability note:* BSD/macOS `wc` left-pads its numbers (`       1`, `  100000`), GNU `wc` does not. Wherever this spec shows a `wc` count, compare it trimmed (or pipe through `tr -d ' '`), in tests and in the `sh` oracle comparison alike.
 
 ---
 
@@ -278,7 +280,7 @@ Three states (unquoted, single-quoted, double-quoted) plus "just saw backslash".
 </details>
 
 <details><summary>Hint 3 (concept): connecting stages</summary>
-After `spawn`, a stage's `child.stdout` is `Option<ChildStdout>`. `Stdio: From<ChildStdout>`, so the next stage's `.stdin(Stdio::from(prev_stdout))` **moves** the parent's end into the setup of the next child; once that child is spawned the parent holds neither end. Keep `prev_stdout: Option<ChildStdout>` as a loop variable and `take()` it. The *last* stage's stdout is inherited (or redirected). The first stage's stdin is inherited (or redirected).
+After `spawn`, a stage's `child.stdout` is `Option<ChildStdout>`. `Stdio: From<ChildStdout>`, so the next stage's `.stdin(Stdio::from(prev_stdout))` **moves** the parent's end into the setup of the next child; once that child is spawned the parent holds neither end -- **provided the `Command` value that received the `Stdio` is dropped too**. `Command` stores its `stdin`/`stdout`/`stderr` configuration (including the moved fd) until the `Command` itself is dropped, so a `Command` kept alive in a loop variable or `Vec` past the spawn still holds the write end and the downstream stage never sees EOF. Build each `Command` inside a helper function or a block (or `drop` it right after `spawn`), and verify the hang by keeping one alive. Keep `prev_stdout: Option<ChildStdout>` as a loop variable and `take()` it. The *last* stage's stdout is inherited (or redirected). The first stage's stdin is inherited (or redirected).
 </details>
 
 <details><summary>Hint 4 (concept): builtins in the middle of a pipeline</summary>
@@ -302,7 +304,7 @@ The handler can only do async-signal-safe work: store into a static `AtomicBool`
 ## Acceptance criteria
 
 - `cargo test` green with ≥ 150 tests: lexer table (R2), parser (R4, including every `Incomplete` and `Syntax` case with positions), expansion (R3, including word splitting), executor unit tests over in-memory streams for builtins, and integration tests for every R5/R7 rule.
-- **Pipeline correctness:** `yes | head -n1`, `seq 1 100000 | wc -l` (100000), `printf x | cat | cat | cat`, and a 1 MB payload through 4 stages complete in < 2 s and leave no zombie or stray process (verify with `ps`).
+- **Pipeline correctness:** `yes | head -n1`, `seq 1 100000 | wc -l` (100000, left-padded on macOS), `printf x | cat | cat | cat`, and a 1 MB payload through 4 stages complete in < 2 s and leave no zombie or stray process (verify with `ps`).
 - **Redirect table:** 20 cases including ordering (`> f 2>&1` vs `2>&1 > f`), appending, missing input file, unwritable directory, redirect on a builtin, redirect on a pipeline stage.
 - **Status table:** exit 0/1/2/127/126, killed by `SIGKILL` (137), `exit 300` (wraps to 44: explain), `$?` after `&&`/`||` chains.
 - **No panics:** a fuzz test feeds 50 000 random strings over the alphabet `a b | & ; < > ' " \ $ { } = ~ # \n space` (generated by an LCG) to `parse` and to `run_line` against `/bin/true`-only commands, asserting no panic and no hang (global timeout). Property test: an input that is `Incomplete` because of an unterminated single quote stays `Incomplete` when any characters other than `'` are appended; say why the same property is *false* for a trailing `|` or `\`.
@@ -320,7 +322,7 @@ The handler can only do async-signal-safe work: store into a static `AtomicBool`
 4. Why do `cd`, `exit` and `export` have to be builtins? Phrase it as a statement about processes, then explain what `cd /tmp | cat` shows about *which process* the builtin runs in.
 5. `Command::new("ls").arg("-l")` — in what exact sense is `arg` borrowing and returning `&mut Command`, and why does that make both `let mut c = Command::new(..); c.arg(..);` and the one-line chain work?
 6. **How would this look in your first language and why is the Rust version different?** Think about: calling `fork`/`dup2`/`close` by hand and forgetting one `close`; what in your Rust code makes the forgotten-close bug harder to write (and where could it still happen)?
-7. Why is `OsString` required for arguments? Show a file name that `String` cannot hold and how your shell passes it through `echo` and `cat`.
+7. Why is `OsString` required for arguments? Show an argument that `String` cannot hold (e.g. the bytes `a\xffb`) and how your shell passes it through `echo` and `/bin/echo`. Since `parse` takes `&str`, get the bytes in via an environment variable: `X=$(printf 'a\377b') sshell -c 'echo "$X"' | od -c`. Do not try to *create a file* with such a name on macOS: APFS rejects non-UTF-8 names (`Illegal byte sequence`); on Linux ext4/tmpfs it works.
 8. Your `ShellState: Clone` for builtin stages: is it a performance problem, and is it the *right* semantic? What does a real shell do instead (a forked process: copy-on-write of the whole address space)? What is the analogy?
 
 ---

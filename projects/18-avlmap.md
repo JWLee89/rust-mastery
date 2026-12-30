@@ -37,14 +37,14 @@ classic trap of a deeply nested `Drop`.
 2. **No `unwrap()`/`expect()` in non-test code** except where an invariant is *proven in a comment* directly above (one line: why `None` is impossible). Count them; the budget is 5.
 3. **No `clone()` of keys or values inside the tree algorithms** (insert/remove/rotate/iterate). `K: Clone` bounds in the core API are a bug.
 4. **Write each rotation first as a diagram in a comment**, then in code. No code before the diagram.
-5. **Public API stays safe and minimal.** Internal helpers are private; `assert_invariants` is `#[cfg(test)]`.
+5. **Public API stays safe and minimal.** Internal helpers are private; `assert_invariants` is `#[cfg(test)]`. Note that `cfg(test)` items are visible only to unit tests *inside* `src/` (`#[cfg(test)] mod tests;`), never to `tests/*.rs` integration tests, which link your crate as an ordinary dependency. So everything that calls `assert_invariants` or builds a degenerate chain out of the private `Node` (the oracle test, the invariant tests, R9) lives in `src/` unit tests (the BTreeMap oracle is fine there: it is test code). Put only public-API tests in `tests/`.
 6. **Recursion is allowed for insert/remove (tree height is O(log n)). It is not allowed for `Drop` or iterators.**
 
 **Forbidden shortcuts (and why):**
 
 | Do not use | Why |
 |---|---|
-| `std::collections::BTreeMap`/`BTreeSet` in `src/` | The whole point. Use as oracle in `tests/` only. |
+| `std::collections::BTreeMap`/`BTreeSet` in non-test code | The whole point. Use as oracle in test code only (`#[cfg(test)]` modules or `tests/`). |
 | `Vec<Option<Node>>` + indices instead of `Box` | A different project (see arena in `domtree`). Here you must wrestle with `Box` ownership. |
 | `Option::map(...)`-chains that hide a move you do not understand | Write the `match`/`take()` form first, refactor to combinators after it passes tests. |
 | `Box<Node>` -> `Rc<Node>` "to make iterators easy" | Removes exactly the borrow problem `Iter`/`IterMut` teach. |
@@ -172,8 +172,8 @@ impl<K: Ord, V> AvlMap<K, V> {
 * **R2 (AVL).** After every public mutation: for each node, `|height(left) - height(right)| <= 1` and `height = 1 + max(children)`; BST order holds; `len` equals node count. For `n` inserts in sorted order the height is ≤ `1.44 * log2(n+2)`.
 * **R3 (insert).** Replacing an existing key keeps the *old key* and returns the old value (document this, as `std` does), so `len` unchanged.
 * **R4 (remove).** Three cases (leaf, one child, two children). For two children, replace by in-order successor *by moving*, not cloning. Rebalancing walks back up the recursion path.
-* **R5 (range).** `range(a..b)`, `range(..=b)`, `range("c"..)` with `Bound::Excluded` on either side (`(Bound<&Q>, Bound<&Q>)`). Panics like `BTreeMap::range` if start > end or both bounds are equal-and-excluded (document it, test it with `#[should_panic]`). `Range` is double-ended and takes O(log n + k).
-* **R6 (iterators).** `Iter` (items `(&K, &V)`), `IterMut` (items `(&K, &mut V)`), `IntoIter` (items `(K, V)`, consuming, double-ended, drops the remainder correctly if not exhausted), plus `IntoIterator` for `AvlMap`, `&AvlMap`, `&mut AvlMap`. All three use O(height) extra space; none recurse.
+* **R5 (range).** `range(a..b)`, `range(..=b)`, `range("c"..)` with `Bound::Excluded` on either side (`(Bound<&Q>, Bound<&Q>)`). Panics like `BTreeMap::range` if start > end or both bounds are equal-and-excluded (document it, test it with `#[should_panic]`). `Range` is double-ended and takes O(log n + k). `IterMut` need not be double-ended.
+* **R6 (iterators).** `Iter` (items `(&K, &V)`), `IterMut` (items `(&K, &mut V)`), `IntoIter` (items `(K, V)`, consuming, double-ended, drops the remainder correctly if not exhausted; note the front and back ends cannot each *own* the same ancestor `Box`, so decide up front how the back end gets its nodes while staying O(height) and without `unsafe`), plus `IntoIterator` for `AvlMap`, `&AvlMap`, `&mut AvlMap`. All three use O(height) extra space; none recurse.
 * **R7 (entry).** `Entry::{Occupied, Vacant}` with `or_insert`, `or_insert_with`, `or_default`, `and_modify`, `key`, and for `OccupiedEntry`: `get`, `get_mut`, `into_mut`, `insert`, `remove`. Word-count example must compile: `*map.entry(w).or_insert(0) += 1;`.
 * **R8 (traits).** `Default`, `Debug` (format `{k: v, ...}` in order), `Clone` (where `K: Clone, V: Clone`, implemented *without recursion on the stack* or proven depth-safe), `PartialEq/Eq` (element-wise, order-significant), `FromIterator<(K, V)>`, `Extend`, `Index<&Q>` (panics on missing key, like `HashMap`).
 * **R9 (drop).** `Drop` frees nodes without recursion deeper than a small constant. Test: dropping a hand-built 1,000,000-node *degenerate* chain (test helper only) does not overflow the stack of a thread spawned with a 256 KiB stack.
@@ -224,7 +224,8 @@ src/map.rs        fn insert_node<K: Ord, V>(link: Link<K, V>, k: K, v: V, old: &
                   fn take_min<K, V>(n: Box<Node<K, V>>) -> (Link<K, V>, Box<Node<K, V>>);   // detach the leftmost
 src/iter.rs       pub struct Iter<'a, K, V> { front: Vec<&'a Node<K, V>>, back: Vec<&'a Node<K, V>>, remaining: usize }
 src/entry.rs      pub enum Entry<'a, K, V> { Occupied(OccupiedEntry<'a, K, V>), Vacant(VacantEntry<'a, K, V>) }
-tests/oracle.rs   tests/invariants.rs   benches as bin: src/bin/bench.rs
+src/tests.rs      #[cfg(test)] oracle + invariants + R9 chain builder (needs private `Node` and `assert_invariants`)
+tests/            public-API-only tests (borrow tests, word-count example)   benches as bin: src/bin/bench.rs
 ```
 
 ### Design decisions you must make and justify
@@ -233,9 +234,9 @@ tests/oracle.rs   tests/invariants.rs   benches as bin: src/bin/bench.rs
 2. **Height storage:** `u8` height per node (max height of a 2^64-node AVL tree is under 100) vs storing only a `-1/0/+1` balance factor (smaller, trickier updates on remove). Choose; justify with `size_of::<Node<u32,u32>>()`.
 3. **`insert` signature:** by-value-in/by-value-out (`fn insert(link: Link) -> Box<Node>`) or `&mut Link` with `take()` at the top. How does each affect the "old value" out-parameter?
 4. **Two-child removal:** extract the successor with a recursive `take_min` returning the new subtree, or swap key/value *by `mem::swap`* with the successor and remove that. Which one avoids a second lookup? Which needs less careful ownership reasoning?
-5. **`Range` start-up:** how do you build the initial stack for "first element ≥ lower bound" in O(log n), for all three `Bound` kinds, with `Borrow<Q>`? How does the *back* end do the mirror image?
+5. **`Range` start-up:** how do you build the initial stack for "first element ≥ lower bound" in O(log n), for all three `Bound` kinds, with `Borrow<Q>`? How does the *back* end do the mirror image? There is no `remaining` count here, so how do the two ends know they have met (and what if they meet on the same node)?
 6. **`IterMut` shape:** see Lab C and Hint 4. State, as a comment above the struct, the invariant that makes your iterator sound.
-7. **`Entry` for `Vacant`:** keep a `&mut AvlMap` and the key and do a *second* insert walk (simple, two lookups) vs a stack of `&mut` links down to the insertion point (one lookup, hard because rebalancing happens on the way back up). Choose v1 = simple; do the other as stretch 1.
+7. **`Entry` for `Vacant`:** `VacantEntry::insert` must return `&'a mut V` to the node it just created. Trap: `insert` *moves* the key into the tree, so "insert, then `get_mut(&key)`" does not compile (E0382) and `K: Clone` is forbidden. Work out how to find the new node again without the key (hint: what did you know *during* the insert walk, and what can a rotation change about it?) vs a stack of `&mut` links down to the insertion point (one walk, hard because rebalancing happens on the way back up). Choose v1 = the first; do the other as stretch 1.
 8. **`ExactSizeIterator`:** a `remaining: usize` counter is trivial; what do you do for `Range`, where the count is not known up front? (Answer: you don't implement it. Say why.)
 
 ### Compiler errors you WILL hit
@@ -244,7 +245,7 @@ tests/oracle.rs   tests/invariants.rs   benches as bin: src/bin/bench.rs
 |---|---|---|---|
 | **E0507** cannot move out of `node.left` which is behind a mutable reference | `rotate_right(&mut self)`: `let l = self.left;` | Moving out would leave `self.left` uninitialised while `self` is still usable. | `self.left.take()`; the `None` left behind is a valid state of the type. |
 | **E0382** use of moved value `node` | after `rotate_left(node)` you read `node.height` | By-value rotation consumes the `Box`. | Use the returned box; arrange each function as "take in, return out". |
-| **E0499 / E0506** cannot borrow `*link` as mutable more than once / cannot assign to `*link` because it is borrowed | `while let Some(n) = link.as_mut() { link = &mut n.left; }` followed by `*link = Some(new_node)` | The scrutinee `link.as_mut()` keeps a reborrow of `*link` alive past the loop, so the final assignment conflicts. | Re-assign via a cursor loop that matches `link` itself: `loop { match link { Some(n) => link = &mut n.left, None => break } }` (this form compiles; work out why); or avoid by recursion. (A known borrow-checker limitation exists in some *conditional return* shapes. If you hit it, restructure rather than reach for `unsafe`.) |
+| **E0499 / E0506** cannot borrow `*link` as mutable more than once / cannot assign to `*link` because it is borrowed | `while let Some(n) = link.as_mut() { link = &mut n.left; }` followed by `*link = Some(new_node)` | The scrutinee `link.as_mut()` keeps a reborrow of `*link` alive past the loop, so the final assignment conflicts. | Re-assign via a cursor loop that matches `link` itself: `loop { match link { Some(n) => link = &mut n.left, None => break } }` (this form compiles; work out why); or avoid by recursion. (A known borrow-checker limitation exists in some *conditional return* shapes. For example, a guard arm such as `Some(n) if n.right.is_some() => cur = &mut n.right, Some(_) => break` followed by a use of `cur` fails with E0499/E0506; test the condition with `cur.as_ref().is_some_and(..)` in the `while` header instead. If you hit it, restructure rather than reach for `unsafe`.) |
 | **E0106** missing lifetime specifier | `pub struct Iter<K, V> { stack: Vec<&Node<K, V>> }` | A struct holding a reference must name the borrow it depends on. | `Iter<'a, K, V>`, plus `K: 'a, V: 'a` is *inferred*; explain why you do not have to write it. |
 | **E0277** `String: Borrow<&str>`, or `Q` size not known at compile time | `get("a")` on `K = String` without `?Sized`, or `get(&"a")` | `Q = str` is unsized; `&"a"` made `Q = &str`. | Add `?Sized` to `Q`; call `get("a")`. |
 | **E0308** mismatched types `Option<&Box<Node>>` vs `Option<&Node>` | `self.left.as_ref()` fed into a function expecting `Option<&Node>` | `as_ref` keeps the `Box`. | `as_deref()`. |
@@ -279,13 +280,13 @@ You cannot keep "a `&mut Node` and also `&mut` to its parts later". Take the nod
 
 ## Acceptance criteria
 
-* `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` all clean.
+* `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check` all clean. Two lints you will meet: `clippy::reversed_empty_ranges` (deny by default) fires on a literal `range(5..3)` in your `#[should_panic]` test, so write it as a `(Bound::Included(&5), Bound::Included(&3))` tuple; and `clippy::type_complexity` fires on a stack of `(&K, &mut V, Option<&mut Node>)` tuples, so give the frame a `type` alias or a small struct.
 * **Oracle test:** 200k random operations (insert / remove / get / range / iter / pop_first) with a seeded hand-written PRNG, comparing every observable result with `BTreeMap` and calling `assert_invariants()` after each mutation (reduce to every 100th op for the largest runs).
 * **Invariants checked by `assert_invariants` (test-only):** BST ordering with *strict* comparison; stored `height` equals recomputed; balance in `{-1,0,1}`; `len` equals node count; no cycles (a visited counter ≤ `len`).
 * **Edge cases (each a named test):** empty map everything; single element remove; remove root with two children; duplicate insert returns `Some(old)`; remove missing key; ascending / descending / zig-zag 100k inserts have height ≤ 1.44·log2(n+2); `range` with each of the 9 bound-kind combinations; `range` on empty range; `rev()` of `range`; `IntoIter` dropped half-way (use a `DropCounter` value type to prove exactly `n` drops overall).
 * **Borrow tests:** compile-fail tests documented in a `docs/` file (or `compile_fail` doctests) proving that you cannot call `insert` while an `Iter` is alive and that two `get_mut` borrows conflict.
 * **Stack test:** R9 under a 256 KiB thread stack for drop and `IntoIter` on the degenerate chain, `Clone` of a valid 1M-node tree, and recursive `insert` of 1M ascending keys, all on the same small stack.
-* **Miri:** `cargo +nightly miri test` passes (it should: no `unsafe`).
+* **Miri:** `cargo +nightly miri test` passes (it should: no `unsafe`). Miri is ~100x slower, so gate the big tests with `cfg!(miri)` (e.g. 3k ops instead of 200k, skip the 1M-node stack tests with `#[cfg_attr(miri, ignore)]`); expect minutes, not seconds, even so.
 * **Perf sanity (release):** insert 1M random `u64`s within 10x of `BTreeMap`; document the ratio and why `BTreeMap` wins (cache behaviour of B-tree nodes vs pointer-chasing).
 
 ## Reflection

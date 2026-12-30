@@ -1,6 +1,6 @@
 # Project 28 — `rex`: a regex engine from scratch, three ways
 
-You will build a regular-expression engine twice over, then race the two: a **backtracking matcher** (simple, and exponential on adversarial input) and a **Thompson NFA simulation** in the style of Pike's VM (linear time), topped by a **lazily built DFA** that caches state sets. You will watch `(a*)*b` take seconds on 30 characters in one engine and microseconds in the other, and you will be able to explain why in terms of data structures rather than slogans.
+You will build a regular-expression engine twice over, then race the two: a **backtracking matcher** (simple, and exponential on adversarial input) and a **Thompson NFA simulation** in the style of Pike's VM (linear time), topped by a **lazily built DFA** that caches state sets. You will watch `(a+)+b` take seconds on about 25 characters in one engine and microseconds in the other, and you will be able to explain why in terms of data structures rather than slogans.
 
 Why this is a good vehicle: a regex engine is a small compiler (text → AST → program) plus two interpreters, so it exercises recursive enums, index-based arenas, set-like `Vec`s, `HashMap` keys built from collections, iterators that borrow from two sources, and an API (`Regex::new -> Result`) that must not panic on user input. It is also the cleanest place to *measure* an algorithmic claim.
 
@@ -141,9 +141,11 @@ fn main() {}
 
 ## Requirements
 
-**R1 — Syntax.** `Regex::new(pattern: &str) -> Result<Regex, Error>` accepts: literals; `.` (any char except `\n`); concatenation; alternation `a|b`; groups `(...)` (capturing) and `(?:...)`; repetition `*`, `+`, `?` (greedy), and lazy variants `*?`, `+?`, `??`; classes `[abc]`, `[a-z0-9_]`, `[^...]`; escapes `\d \w \s \D \W \S` and `\.` `\\` `\n` `\t` plus any escaped punctuation; anchors `^` and `$` (start/end of *haystack* only). Counted repetition `{n}`, `{n,}`, `{n,m}` is **R1b** (do it in M3 by AST desugaring, not by extending the matchers).
+**R1 — Syntax.** `Regex::new(pattern: &str) -> Result<Regex, Error>` accepts: literals; `.` (any char except `\n`); concatenation; alternation `a|b`; groups `(...)` (capturing) and `(?:...)`; repetition `*`, `+`, `?` (greedy), and lazy variants `*?`, `+?`, `??`; classes `[abc]`, `[a-z0-9_]`, `[^...]`; escapes `\d \w \s \D \W \S` and `\.` `\\` `\n` `\t` plus any escaped punctuation; anchors `^` and `$` (start/end of *haystack* only). Counted repetition `{n}`, `{n,}`, `{n,m}` is **R1b** (do it in M3 by AST desugaring, not by extending the matchers; keep the count in the AST until then, or `to_pattern` cannot round-trip it).
 
-**R2 — Errors.** Every malformed pattern returns `Err(Error)` carrying the *byte offset* and a kind: `UnclosedGroup`, `UnexpectedClose`, `NothingToRepeat`, `BadClassRange`, `UnclosedClass`, `TrailingBackslash`, `BadRepeat`, `TooBig` (program exceeds a limit you pick). `Error: std::error::Error + Display`. Nothing in the library panics on any `&str` input; R9 checks this.
+**Pinned details** (the spec used to leave these open, and your M1 tests need one answer): empty alternatives and empty groups are legal (`a|`, `()`, `(|a)+`); a `]` that is the *first* item of a class is a literal, so `[]` and `[^]` are `UnclosedClass`; a trailing `-` is literal (`[a-]` is fine); `*`, `+`, `?`, `{` where an atom is expected are `NothingToRepeat`; `{` after an atom must start a valid `{n}`/`{n,}`/`{n,m}` (anything else, `n > m`, or a count too large to fit your integer type, is `BadRepeat`); `\` followed by an ASCII letter or digit other than `d w s D W S n t` (for example `\q`, and `\b` since word boundaries are out of scope) is `BadEscape`, so add that kind. `UnclosedGroup` and `UnclosedClass` report the offset of the opening `(` / `[`; `UnexpectedClose` the offset of the `)`; `TrailingBackslash` the offset of the `\`; `BadClassRange` the offset of the range's low end; `BadRepeat` the offset of the `{`.
+
+**R2 — Errors.** Every malformed pattern returns `Err(Error)` carrying the *byte offset* and a kind: `UnclosedGroup`, `UnexpectedClose`, `NothingToRepeat`, `BadClassRange`, `UnclosedClass`, `TrailingBackslash`, `BadEscape`, `BadRepeat`, `TooBig` (nesting depth or program size exceeds a limit you pick; a pattern like `(a{1000}){1000}` must be rejected before it allocates a million instructions). `Error: std::error::Error + Display`. Nothing in the library panics on any `&str` input; R9 checks this.
 
 **R3 — API.**
 ```rust
@@ -159,21 +161,21 @@ Spans are **byte offsets on `char` boundaries**; `as_str` is a zero-copy slice o
 
 **R4 — Semantics (leftmost-first, Perl-style).** The match returned is the one that starts earliest; among those starting there, the one a backtracker would find first (alternatives left to right, greedy quantifiers prefer more). Examples: `a|ab` on `ab` → `a`; `a*?` on `aaa` → empty match at 0; `(a|ab)(c|bcd)` on `abcd` → `abcd`.
 
-**R5 — Three engines behind one trait-free seam.** `Engine::Backtrack`, `Engine::Pike`, `Engine::Dfa`, selectable by `Regex::with_engine(pattern, engine)`; `Regex::new` picks the best. All three must return identical `find` results (R9).
+**R5 — Three engines behind one trait-free seam.** `Engine::Backtrack`, `Engine::Pike`, `Engine::Dfa`, selectable by `Regex::with_engine(pattern, engine)`; `Regex::new` picks the best. All three must return identical `find` results (R9). A forward DFA only reports match *ends*: for `find`, run it anchored at each candidate start in turn (quadratic worst case; the reverse-DFA stretch goal removes that).
 
 **R6 — `find_iter` rule for empty matches.** After a match ending at `e`: the next search starts at `e`; an empty match whose start equals the previous match's end is skipped; after an empty match, advance by one *char* (not one byte). `a*` on `baaac` yields spans `0..0, 1..4, 5..5`. `\b`-style lookaround is out of scope.
 
-**R7 — Catastrophic backtracking demo.** A binary `rex-bench` prints a table for `(a*)*b` against `"a"*n` for n = 10, 12, … until the backtracker exceeds 2 s (give it a step budget and an `Err(BudgetExceeded)`; the other engines have none), with all three engines in columns. The Pike column must be flat-ish (linear in n·|program|).
+**R7 — Catastrophic backtracking demo.** A binary `rex-bench` prints a table for `(a+)+b` against `"a"*n` for n = 10, 12, … until the backtracker exceeds 2 s (give the *backtracker module's* entry point a step budget and an `Err(Exhausted)`/`BudgetExceeded`; the other engines have none), with all three engines in columns. The Pike column must be flat-ish (linear in n·|program|). `Regex::find` returns `Option`, so a budget cannot surface through it: let the bench call the backtracker directly, and have `Engine::Backtrack` through `Regex` run unbudgeted. Reference numbers (release, Apple silicon, one start position's worth of work times the start positions): about 15M steps at n = 20, 235M at n = 24, 4x per +2. **Pitfall:** `(a*)*b` is *not* exponential under the path guard of Hint 3 (about 4.5·n² steps total, because re-entering the inner loop at the position it just exited is cut as an empty cycle). It is exponential only under a Perl-style guard that cuts a loop iteration which consumed nothing (see Hint 3 and R9). Measure both and explain the difference.
 
 **R8 — Program dump.** `rex --dump 'a(b|c)*d'` prints the NFA program one instruction per line with its index, e.g. `3: split 4, 7`. Format is yours; it is tested for *stability* by one golden test.
 
-**R9 — Differential fuzzing with a hand-rolled LCG.** A test generates ≥ 20,000 `(pattern, haystack)` pairs from a grammar over alphabet `{a,b,c}` using an LCG (`x = x * 6364136223846793005 + 1442695040888963407`, wrapping), runs all engines, and asserts equal `is_match` and `find`. Failures print the seed, pattern and haystack. Also: 20,000 *random byte strings decoded with `String::from_utf8_lossy`* as patterns must return `Ok` or `Err`, never panic.
+**R9 — Differential fuzzing with a hand-rolled LCG.** A test generates ≥ 20,000 `(pattern, haystack)` pairs from a grammar over alphabet `{a,b,c}` (haystacks of length 0..8; give the backtracker a step budget and count, rather than fail on, exhausted cases) using an LCG (`x = x * 6364136223846793005 + 1442695040888963407`, wrapping; use the high bits, the low bits of an LCG are poor), runs all engines, and asserts equal `is_match` and `find`. Include nullable loops in the grammar (`(a*)*`, `(|a)+`, `(a|)*?`, anchors under `*`): that is where engines disagree. **Empty-loop semantics must be identical across engines.** The Hint 3 path guard agreed with Pike and the DFA on all 30,000 generated cases in the reference run; a Perl-style "iteration consumed nothing" guard disagreed on about 17 of 30,000 (for example `((([ab]+))|.*?)+|\w{1,2}` on `accbbb`: 0..1 versus 0..2). Pick one guard, say so in `DESIGN.md`, and restrict the generator if you pick the Perl one. Failures print the seed, pattern and haystack. Also: 20,000 *random byte strings decoded with `String::from_utf8_lossy`* as patterns must return `Ok` or `Err`, never panic.
 
-**Example session**
+**Example session** (plain `rex PATTERN HAYSTACK` prints one line, `no match` when there is none; the `--all-engines` flag and its report format are yours to define, this is the shape)
 ```text
 $ rex 'a(b|c)*d' 'xxabcbdyy'
 2..7 "abcbd"
-$ rex '(a*)*b' "$(printf 'a%.0s' {1..40})"
+$ rex --all-engines '(a+)+b' "$(printf 'a%.0s' {1..40})"
 backtrack: BudgetExceeded after 50000000 steps
 pike:      no match (0.04 ms)
 dfa:       no match (0.01 ms)
@@ -203,7 +205,7 @@ dfa:       no match (0.01 ms)
 - **M4.** *Think first:* A "thread" is `(pc, captures?)`. Why do you need *two* lists (current, next) and why must their order be preserved? How do you add a state to a list at most once per step in O(1) without clearing an O(n) array each step? *Checkpoint:* why is Pike O(|haystack| × |program|) even for `(a*)*b`?
 - **M5.** *Think first:* What is a DFA state *here* — a set, a list, or a list plus a flag? How does leftmost-first priority survive determinisation? What is the memory ceiling, and what do you do when the cache is full? *Checkpoint:* give an input that makes the lazy DFA build a new state at every byte, and say what your engine does then.
 - **M6.** *Think first:* What does `FindIter` own and what does it borrow? Which type holds the "last match end"? *Checkpoint:* explain the `a*` on `baaac` result span by span.
-- **M7.** *Think first:* Which parts of `Regex` are immutable after `new`, and where would a *mutable* cache (the DFA states) live if `is_match` takes `&self`? *Checkpoint:* what did you choose (`RefCell`, `Mutex`, per-call scratch passed in, `&mut self`) and what does it cost the caller?
+- **M7.** *Think first:* Which parts of `Regex` are immutable after `new`, and where would a *mutable* cache (the DFA states) live if `is_match` takes `&self`? *Checkpoint:* what did you choose (`RefCell`, `Mutex`, per-call scratch passed in, `&mut self`) and what does it cost the caller? (`RefCell<Dfa>` inside `Regex` makes `Regex: !Sync`, so it fails the `Send + Sync` acceptance test: find the error. If you use `Mutex`, `lock()` can return a poison error: handle it, do not `unwrap` it.)
 
 ---
 
@@ -261,15 +263,15 @@ Each precedence level is one function that calls the next-tighter one in a loop.
 </details>
 
 <details><summary>Hint 3 (concept): the empty-loop guard</summary>
-In the backtracker, remember the input position at which you last *entered* a given loop instruction on the current path; if you come back to the same `(pc, pos)` without consuming, cut that path. A `visited: Vec<bool>` of size `prog.len() * (hay.len()+1)` does it and also *memoizes* (ask yourself: what does that do to the complexity, and why is it not what real backtrackers do?).
+In the backtracker, remember the input position at which you last *entered* a given loop instruction on the current path; if you come back to the same `(pc, pos)` without consuming, cut that path. A `visited: Vec<bool>` of size `prog.len() * (hay.len()+1)` does it and also *memoizes* (ask yourself: what does that do to the complexity, and why is it not what real backtrackers do?). Careful, even the path-only version is stronger than it looks: with `Split` re-entry cut at the same position, `(a*)*b` stops being exponential (the outer loop re-enters the inner `Split` at the position where it just left it). Use `(a+)+b` or `(a|aa)+b` for R7, and predict before measuring whether `(a*)*b` blows up.
 </details>
 
 <details><summary>Hint 4 (shape): the Pike step</summary>
-`clist` and `nlist` are `SparseSet`s holding `pc`s in insertion order. A sparse set is `dense: Vec<usize>` + `sparse: Vec<usize>` where `i` is a member iff `sparse[i] < dense.len() && dense[sparse[i]] == i`. Clearing is `dense.clear()`. `addthread(list, pc)` recursively follows `Jmp`/`Split`/`Save`/`Assert` (the epsilon closure) and only inserts "consuming" instructions and `Match`. When you see `Match` in `clist`, stop processing lower-priority threads in that step: that single `break` implements leftmost-first.
+`clist` and `nlist` are `SparseSet`s holding `pc`s in insertion order. A sparse set is `dense: Vec<usize>` + `sparse: Vec<usize>` where `i` is a member iff `sparse[i] < dense.len() && dense[sparse[i]] == i`. Clearing is `dense.clear()`. `addthread(list, pc)` follows `Jmp`/`Split`/`Save`/`Assert` (the epsilon closure; an explicit stack avoids deep recursion) and only appends "consuming" instructions and `Match` to the thread list. The *set* must record **every** pc you visit, including `Split` and `Jmp`, or an empty loop such as `(|a)*` never terminates and `(a*)*` goes exponential again. Each thread also needs the position where it started, or the engine cannot report the match start for an unanchored search. When you see `Match` in `clist`, stop processing lower-priority threads in that step: that single `break` implements leftmost-first.
 </details>
 
 <details><summary>Hint 5 (shape): a DFA state is the *ordered* closure</summary>
-Key = the ordered `Vec<usize>` of consuming-instruction pcs (plus whether `Match` is in it). Transition on char `c`: step each pc in order, collect the next pcs through `addthread`, truncating after the first `Match` encountered in order. Intern with `HashMap<Vec<usize>, StateId>`; store states in `Vec<State>`. Do the lookup with a reusable scratch `Vec` and `get(&scratch[..])` so a cache *hit* never allocates (Lab 4).
+Key = the ordered `Vec<usize>` of consuming-instruction pcs (plus whether `Match` is in it). Transition on char `c`: step each pc in order, collect the next pcs through `addthread`, truncating after the first `Match` encountered in order. Two traps the reference run hit: a pending `AssertEnd` must stay in the state (resolve it in a separate end-of-input step, and cache that answer in the state), and the end-of-input closure must know whether the position is 0, or `$^` and `$+(\w?){2}^+?` on the empty haystack disagree with Pike (keep an at-start marker in the start state's key). Intern with `HashMap<Vec<usize>, StateId>`; store states in `Vec<State>`. Do the lookup with a reusable scratch `Vec` and `get(&scratch[..])` so a cache *hit* never allocates (Lab 4).
 </details>
 
 ---

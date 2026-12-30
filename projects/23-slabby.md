@@ -152,7 +152,7 @@ fn main() {
 **R2.** `fn alloc<T>(&self, value: T) -> &mut T` (panics or calls `handle_alloc_error` when full: decide and document) and its fallible sibling `try_alloc<T>(&self, T) -> Result<&mut T, T>` (returns the value if full; why must it return it?). Respects `align_of::<T>()`; zero-sized `T` consume no bytes.
 **R3.** `fn alloc_slice_copy<T: Copy>(&self, &[T]) -> &mut [T]`, `fn alloc_str(&self, &str) -> &mut str`, and `fn alloc_from_iter<T, I: ExactSizeIterator<Item=T>>(&self, I) -> &mut [T]` (what if the iterator panics halfway? what if its `len()` lies?).
 **R4.** `fn reset(&mut self)`; `fn used(&self) -> usize`; `fn remaining(&self) -> usize`.
-**R5.** *Drop policy* (choose and document): (a) never runs destructors (document it loudly; restrict `alloc` to `T: Copy` or add `alloc_leaky`), or (b) keeps a drop list and runs destructors in reverse allocation order on `reset`/`Drop`. v1 = (a); the v2 = (b) is stretch goal 1.
+**R5.** *Drop policy* (choose and document): (a) never runs destructors (document it loudly; restrict `alloc` to `T: Copy` or add `alloc_leaky`), or (b) keeps a drop list and runs destructors in reverse allocation order on `reset`/`Drop`. v1 = (a); v2 = (b) is stretch goal 1.
 
 ### Part 2 — `Slab<T>` with generational keys
 
@@ -163,22 +163,22 @@ fn main() {
 
 ### Part 3 — `SizeClassAlloc` (`GlobalAlloc`)
 
-**R10.** `pub struct SizeClassAlloc<const BYTES: usize>` with `const fn new()`. Backing store: an `#[repr(align(4096))]` `UnsafeCell<[u8; BYTES]>` inside the struct (so tests can make small local instances) — `static` instances work because `new` is `const`.
+**R10.** `pub struct SizeClassAlloc<const BYTES: usize>` with `const fn new()`. Backing store: an `UnsafeCell<[u8; BYTES]>` inside the struct, wrapped in a small private struct that carries `#[repr(align(4096))]` (`repr(align)` applies to your own types, not to a field or to `UnsafeCell`; the 4096 base alignment is what makes class-aligned carving correct), so tests can make small local instances — `static` instances work because `new` is `const`.
 **R11.** Size classes `16, 32, 64, 128, 256, 512, 1024, 2048` bytes. A request whose `Layout.size().max(align)` fits a class is served from that class; each class has a singly linked **free list stored inside the freed blocks** (first word = next pointer). When a free list is empty, **carve** a fresh block from the unused tail of the buffer (bump).
 **R12.** A request whose `max(size, align)` exceeds 2048, or any request made after the buffer is exhausted, **falls back to `System`**. (Decide how you make a class-`N` block satisfy any `align <= N`; carving blocks at multiples of their own class size is one way, and it has a cost you should measure.) `dealloc` decides which side owns a pointer by an **address-range check** against the buffer (use `addr()` comparisons only; no deref).
 **R13.** `alloc_zeroed` zeroes only what it must (a recycled block is dirty; a freshly carved one may or may not be, depending on your static initialiser; reason about it). `realloc` returns the same pointer when old and new request map to the same class, otherwise allocates/copies/frees.
 **R14.** Thread safety: a spin lock you write from `AtomicBool` (`compare_exchange_weak` acquire/`store` release) guards the free lists and bump pointer. Document why `Ordering::Acquire`/`Release` is enough and what `Relaxed` would break.
 **R15.** Instrumentation via static atomics (no allocation): `allocs`, `deallocs`, `bytes_live`, `bytes_peak`, per-class hits, `fallbacks`. `stats() -> Stats` (a plain `Copy` struct).
-**R16.** `examples/demo.rs` installs it with `#[global_allocator]` and prints, for a workload (build a `HashMap<String, Vec<u32>>` of 10 000 entries, then drop it): `stats()` snapshots taken *before the workload*, *after building* and *after dropping*, and the *leak check* on **deltas**: `(allocs_after_drop - allocs_before) == (deallocs_after_drop - deallocs_before)` and `bytes_live_after_drop == bytes_live_before`. Do **not** assert absolute zero: the Rust runtime allocates before `main` and `println!` lazily allocates stdout's buffer and never frees it. Find out how many bytes `bytes_live` already shows at the top of `main` and say what they are in DESIGN.md.
+**R16.** `examples/demo.rs` installs it with `#[global_allocator]` and prints, for a workload (build a `HashMap<String, Vec<u32>>` of 10 000 entries, then drop it): `stats()` snapshots taken *before the workload*, *after building* and *after dropping*, and the *leak check* on **deltas**: `(allocs_after_drop - allocs_before) == (deallocs_after_drop - deallocs_before)` and `bytes_live_after_drop == bytes_live_before`. Do **not** assert absolute zero: the Rust runtime allocates before `main` and `println!` lazily allocates stdout's buffer (1 KiB, one allocation) and never frees it. That means the first `println!` must happen *before* your "before" snapshot (or print everything at the end from saved snapshots), otherwise your own delta check fails by exactly that buffer. Decide what `bytes_live` counts (the requested `Layout::size()` is the choice that keeps `dealloc` and same-class `realloc` consistent) and document it. Find out how many bytes `bytes_live` already shows at the top of `main` and say what they are in DESIGN.md.
 
 Example output shape:
 
 ```text
 $ cargo run --release --example demo
 before: allocs=<small, nonzero> bytes_live=<small>
-after build: +21043 allocs, bytes_live +1_188_320, peak=1_190_112, fallbacks=3
-after drop: +21043 deallocs, bytes_live delta=0
-class hits: 16=10012 32=10003 64=17 ... fallbacks=3     (illustrative numbers, yours will differ)
+after build: +20013 allocs, bytes_live +1_076_824, peak=1_400_656, fallbacks=9
+after drop: +20013 deallocs, bytes_live delta=0
+class hits: 16=20001 64=2 256=1 ... fallbacks=9     (illustrative numbers, yours will differ; fallbacks come from the HashMap's table growing past 2 KiB, so expect roughly 8-10, not 0 and not thousands)
 ```
 
 ## Milestones
@@ -218,7 +218,7 @@ unsafe impl<const BYTES: usize> GlobalAlloc for SizeClassAlloc<BYTES> { /* alloc
 
 ### Decisions you must make and justify
 
-1. **Bump cursor as offset or address?** An *offset* from `base` is easy to bound-check but rounding it up is only correct if `base` is aligned to the maximum alignment you accept (so you cap `align` or over-align the chunk). An *address* rounds correctly always but needs `ptr.with_addr(..)` to rebuild a pointer with the chunk's provenance. Pick, list the failure mode of the other, and test it with `align = 64` and a deliberately misaligned base.
+1. **Bump cursor as offset or address?** An *offset* from `base` is easy to bound-check but rounding it up is only correct if `base` is aligned to the maximum alignment you accept (so you cap `align` or over-align the chunk). An *address* rounds correctly always but needs `ptr.with_addr(..)` to rebuild a pointer with the chunk's provenance. Pick, list the failure mode of the other, and test it with `align = 64` and a deliberately misaligned base. (Note for Miri: with `-Zmiri-symbolic-alignment-check`, handing out an align-64 `&mut` from a chunk whose *allocation* is only 16-aligned is reported as UB even when the address happens to be right. Either over-align the chunk (R1 says "alignment ≥ 16", so choose a larger one or cap the supported `align`), or run that one test without the flag.)
 2. **Slab slot representation (RawSlab).** (a) `enum Slot<T> { Occupied(T), Vacant(next) }` (safe, can be niche-optimised, but then what is `MaybeUninit` doing?), (b) `struct Slot<T> { generation: u32, state: u8, data: MaybeUninit<T> }` + a union for the free link, (c) separate `Vec<u32>` generations + `MaybeUninit<T>` array. Compare size for `T = u8`, `u64`, `String`, and growth/realloc complexity.
 3. **Growth.** Doubling vs `1.5×` vs fixed chunks. With `realloc` the slots *move*: what does that do to outstanding `&T` references? (Why is the answer "nothing" for a safe API and what in the signature of `get` guarantees it?) Observe `Vec`'s capacity sequence for `u64` and for `()` before choosing.
 4. **Class mapping.** A `match` ladder, a table, or `leading_zeros` of `(size - 1)`. Which has no branch and why do you still need a bounds check?
@@ -257,7 +257,7 @@ Write a table with columns *state / generation / `data` initialised? / free-link
 
 <details><summary>Hint 4 (concept pointer): growth with `realloc`</summary>
 
-`Layout::array::<Slot<T>>(n)` returns a `Result` (why can it fail?). `std::alloc::realloc(ptr, old_layout, new_size)` takes the *old* layout and the new size in bytes; its result may be a different address, and the old pointer is invalid after success. If it returns null the **old block is still valid**. For `size_of::<Slot<T>>() == 0` do you even allocate?
+`Layout::array::<Slot<T>>(n)` returns a `Result` (why can it fail?). `std::alloc::realloc(ptr, old_layout, new_size)` takes the *old* layout and the new size in bytes; its result may be a different address, and the old pointer is invalid after success. If it returns null the **old block is still valid**. If `size_of::<Slot<T>>() == 0` (possible only if you keep generations in a side array) do you even allocate? With generations inside `Slot`, it is never zero: check your own layout.
 </details>
 
 <details><summary>Hint 5 (shape of solution): free-block links</summary>
@@ -274,12 +274,12 @@ Wrap the `AtomicBool` in a private `Guard<'a>` whose `Drop` releases, and whose 
 
 Miri is not part of the stable toolchain's default components: `rustup toolchain install nightly --component miri`, then `cargo +nightly miri test`. Useful flags
 (`MIRIFLAGS`): `-Zmiri-strict-provenance` (rejects int→pointer casts), `-Zmiri-symbolic-alignment-check` (catches alignment that is only right by luck of the allocator),
-`-Zmiri-backtrace=full`. Run the *local-instance* unit tests under Miri; guard the heavy stress test with `#[cfg(miri)]` to shrink iteration counts (Miri is ~100× slower). The `#[global_allocator]` integration test may need to be skipped under Miri. Say in DESIGN.md what you skipped and why.
+`-Zmiri-backtrace=full`. Run the *local-instance* unit tests under Miri; guard the heavy stress test with `#[cfg(miri)]` to shrink iteration counts (Miri is ~100× slower). The `#[global_allocator]` integration test (every `Box`/`Vec` in the test harness goes through your allocator) is likely to fail under Miri's default Stacked Borrows even when the local-instance tests pass: the pointer a `Box` hands to `dealloc` is a protected, size-limited reference, and your free-list link write (first word of the freed block) and later re-issue of that block interact badly with it. Run it with `-Zmiri-tree-borrows`, or skip it under `#[cfg(miri)]`, and explain in DESIGN.md which you did and what the difference between the two models is.
 
 ## Acceptance criteria
 
 * `cargo test` green; `cargo clippy --all-targets -- -D warnings` clean (with `undocumented_unsafe_blocks` on); `cargo doc` has no warnings and every `unsafe fn` shows a `# Safety` section.
-* **Miri** (`cargo +nightly miri test`, flags above): all `bump`, `slab`, and local `SizeClassAlloc` tests pass. If you cannot run Miri, the build is **not done**: instead install it or run on CI.
+* **Miri** (`cargo +nightly miri test`, flags above): all `bump`, `slab`, and local `SizeClassAlloc` tests pass (default Stacked Borrows; the over-aligned-chunk test per the note in Decision 1). If you cannot run Miri, the build is **not done**: instead install it or run on CI.
 * `bump`: allocations of mixed types are aligned (`ptr.addr() % align == 0` asserted for every allocation in a randomized sequence, 10 000 steps); no two returned ranges overlap (assert on address intervals); `reset` then re-allocation returns the original first address.
 * `slab`: counting-drop test: after inserts/removes/`retain`/drop, `created == dropped` and a value is never dropped while its key is live; stale-key test across 1 000 insert/remove cycles on one slot; `RawSlab` and `SafeSlab` agree under a randomized op sequence (use a hand-written xorshift PRNG; no `rand`).
 * `SizeClassAlloc`: for every class, `alloc; dealloc; alloc` returns the same address; `alloc(Layout::from_size_align(24, 8))` and `(32, 32)` land in class 32 and 32 respectively; requests of `(4096, 4096)` and `(1, 8192)` take the fallback and `dealloc` frees them via `System` (count `fallbacks`); exhausting a 64 KiB buffer triggers fallback, not failure.
