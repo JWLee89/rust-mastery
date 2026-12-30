@@ -433,7 +433,7 @@ Vec<Box<Particle>>:   [*][*][*][*]                    each * is a potential cach
 
 Even "insert in the middle" is often faster on a `Vec` (a `memmove` of contiguous bytes) than on
 a linked list (a pointer chase to find the spot) up to surprisingly large sizes. The same goes
-for AoC grids: `Vec<Vec<char>>` is one allocation per row and 4 bytes per ASCII cell; a flat
+for puzzle-style grids: `Vec<Vec<char>>` is one allocation per row and 4 bytes per ASCII cell; a flat
 `Vec<u8>` indexed by `y * w + x` is one allocation and 1 byte per cell (ex18 measured 4.4x faster
 for parse + flood fill on a 140x140 grid).
 
@@ -614,7 +614,7 @@ a best practice; add it to small, hot, non-generic functions in libraries.
 `HashMap::new()` uses `RandomState`: SipHash-1-3 with random keys per map. It's designed so an
 attacker who controls the keys (HTTP headers, user names) can't force every key into one bucket
 (HashDoS). The price is speed: for small keys like `u32` or short strings, hashing dominates the
-cost of `insert`/`get`. When the keys are not attacker-controlled (AoC input, compiler internals,
+cost of `insert`/`get`. When the keys are not attacker-controlled (parsed input files, compiler internals,
 your own ids), use a faster hasher:
 
 ```rust
@@ -634,7 +634,7 @@ some DoS resistance), `foldhash` (the default hasher of the `hashbrown` crate to
 
 And remember the bigger lever from ex09: **if the keys are small integers, don't hash at all.** A
 `[u32; 26]` for letter counts was 8x faster than a `HashMap<char, u32>` (0.87 ms vs 7.1 ms);
-2-letter AoC node names map to `0..676` with arithmetic; a `[bool; 256]` is a set of bytes; a
+2-letter node names map to `0..676` with arithmetic; a `[bool; 256]` is a set of bytes; a
 `u64` is a set of 64 small integers; a `Vec<u64>` bitset (ex13) intersected 33,000-member sets in
 0.67 µs vs 379 µs for `HashSet` (over 500x).
 
@@ -716,7 +716,7 @@ fn main() -> io::Result<()> {
 Measured (ex11, 100,000 lines to a file): unbuffered 2.97 s, `BufWriter` 6.3 ms (~470x),
 formatting by hand into one `Vec<u8>` and a single `write_all` 3.5 ms.
 
-**Input.** For AoC-sized input (KB to a few MB), read the whole file at once:
+**Input.** For small inputs (KB to a few MB), read the whole file at once:
 `std::fs::read_to_string(path)?` (validates UTF-8 once) or `std::fs::read(path)?` (raw bytes, no
 validation). For large streams, wrap the file in `BufReader` and reuse one `String` with
 `read_line` (ex: broken/b01), rather than `lines()`, which allocates a `String` per line.
@@ -860,7 +860,7 @@ Summary of what the exercises measured on an M2 Pro (median of 20-50 runs, relea
 | ex06 SoA conditional store → select                 | 1.45 ms    | 0.47 ms    | 3x      |
 | ex08 `to_string` + `parse` → byte scanner           | 5.9 ms     | 1.6 ms     | 3.6x    |
 | ex18 `Vec<Vec<char>>` + `HashSet` → flat `Vec<u8>`  | 1.65 ms    | 0.37 ms    | 4.4x    |
-| ex12 AoC stones ×25, simulate → memoize             | 340 µs     | 76 µs      | 4.5x (×75: impossible → 0.3 ms) |
+| ex12 stones ×25, simulate → memoize             | 340 µs     | 76 µs      | 4.5x (×75: impossible → 0.3 ms) |
 | ex14 branchy → branchless sum                       | 61 µs      | 61 µs      | 1x (LLVM already did it) |
 
 What is zero-cost and what isn't:
@@ -954,7 +954,7 @@ vector instructions. Try the conditional-store version of `step` and measure (15
 Review: Module 08 drills.
 
 **Day 4 — Parsing and lookup tables.** Read 3.11-3.12 (30 min). Exercises ex08, ex09, ex10
-(75 min). Rewrite the input parsing of one of your own AoC solutions with the `ints` iterator and
+(75 min). Rewrite the input parsing of one of your own earlier programs with the `ints` iterator and
 time it. Drills 7-8, plus drills 3-4 (day-3 repetition for drills from day 2: due today). Project
 milestone 1.
 
@@ -970,7 +970,7 @@ first drills). Answer the self-check questions without looking. Project mileston
 goals in the following days.
 
 After the module: keep drills 3, 7, 10 and 12 in your weekly rotation (day 14, then monthly);
-they are the ones you will type most often in AoC.
+they are the ones you will type most often in everyday Rust.
 
 ## 9. Self-check questions
 
@@ -1045,7 +1045,7 @@ writes into 8 KiB chunks.
 
 When an attacker controls the keys (network input, user-provided names): with a fixed,
 non-randomized hash they can craft many colliding keys and turn O(1) operations into O(n)
-(HashDoS). For trusted data (AoC input, internal ids), a fast hasher is fine.
+(HashDoS). For trusted data (trusted input, internal ids), a fast hasher is fine.
 </details>
 
 10. What do `#[cold]` and `#[inline(never)]` achieve on an error-reporting function?

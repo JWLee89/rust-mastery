@@ -129,7 +129,7 @@ pub fn sum_lines(input: &[u8]) -> i64 {
 // Alternative approaches:
 // - SWAR ("SIMD within a register"): load 8 digit bytes as one u64 and combine them with three
 //   multiply/shift steps. That is what the fastest parsers (e.g. in `atoi_simd`) do.
-// - When the format is rigid (AoC "Button A: X+94, Y+34"), parsing by fixed offsets beats a
+// - When the format is rigid (e.g. "Button A: X+94, Y+34"), parsing by fixed offsets beats a
 //   general scanner. Measure before getting clever: often I/O or the algorithm dominates.
 // - The `memchr` crate finds delimiters with SIMD; `bstr` gives `&[u8]` string utilities.
 

@@ -3,7 +3,7 @@
 //! **Difficulty:** ★★
 //!
 //! **Goal:** a `HashMap<char, usize>` for letter counts hashes every key with SipHash, probes a
-//! table, and allocates. When keys are small integers (bytes, letters, 2-letter AoC node names,
+//! table, and allocates. When keys are small integers (bytes, letters, 2-letter node names,
 //! grid coordinates), the key *is* the index: a `[u32; 26]` or `Vec<T>` indexed directly is one
 //! load, no hashing, no allocation, and sits in one or two cache lines.
 //!
@@ -66,7 +66,7 @@ pub fn first_repeated_byte(s: &[u8]) -> Option<u8> {
         .find(|&b| std::mem::replace(&mut seen[usize::from(b)], true))
 }
 
-/// Interns two-uppercase-letter names (like AoC valve names `"AA"`, `"ZZ"`) into dense ids
+/// Interns two-uppercase-letter names (like two-letter valve names `"AA"`, `"ZZ"`) into dense ids
 /// `0, 1, 2, ...` in order of first appearance. Lookups are a single array load.
 #[derive(Debug, Clone)]
 pub struct NameIds {

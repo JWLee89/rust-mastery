@@ -3,7 +3,7 @@
 //! **Difficulty:** ★★★
 //!
 //! **Goal:** a `HashSet<usize>` spends ~16+ bytes per member plus hashing. When members are
-//! small dense integers (node ids, grid cells, "visited" flags, AoC valve masks), a bitset spends
+//! small dense integers (node ids, grid cells, "visited" flags, valve masks), a bitset spends
 //! **one bit**, and set operations become word-wide `|`, `&`, `& !` that process 64 members per
 //! instruction (more with SIMD). Implement a growable bitset with fast iteration over members.
 //!
@@ -161,7 +161,7 @@ impl FromIterator<usize> for BitSet {
 }
 
 // Alternative approaches:
-// - Fixed universe ≤ 64 or ≤ 128 (AoC "which valves are open"): a bare `u64`/`u128` *is* the
+// - Fixed universe ≤ 64 or ≤ 128 ("which valves are open"): a bare `u64`/`u128` *is* the
 //   set, it is `Copy`, hashable, and fits in a register — perfect as a memo key.
 // - Crates: `fixedbitset`, `bit-set`, `roaring` (compressed, for huge sparse sets).
 

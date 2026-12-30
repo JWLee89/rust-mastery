@@ -593,7 +593,7 @@ fn works() {
 
 ---
 
-## Drill 14 ★ — Flat AoC grid (10 min)
+## Drill 14 ★ — Flat grid (10 min)
 
 `struct Grid { w: usize, h: usize, cells: Vec<u8> }` with `parse(&[u8]) -> Grid` (lines of equal
 length, ignore empty lines and a trailing `\r`), `get(x, y) -> Option<u8>`, and

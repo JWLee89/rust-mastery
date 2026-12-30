@@ -189,7 +189,7 @@ mod tests {
     }
 
     #[test]
-    fn aoc_example() {
+    fn stones_example() {
         // From the puzzle text: "125 17" -> 22 stones after 6 blinks, 55312 after 25.
         assert_eq!(count_stones_naive(&[125, 17], 6), 22);
         assert_eq!(count_stones(&[125, 17], 6), 22);

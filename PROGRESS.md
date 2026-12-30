@@ -896,7 +896,7 @@ Your single source of truth: what you've done, what's due, what keeps biting you
 | D11 Bitset | | | | | | [ ] |
 | D12 FxHasher | | | | | | [ ] |
 | D13 Scoped-thread parallel sum | | | | | | [ ] |
-| D14 Flat AoC grid | | | | | | [ ] |
+| D14 Flat grid | | | | | | [ ] |
 
 **Project milestones**
 

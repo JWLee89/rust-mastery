@@ -14,7 +14,7 @@ Every project uses the same sections:
 | **Ground rules / forbidden shortcuts** | Constraints that stop you bypassing the lesson (no `unwrap`, no `clone` without a reason, no crates, ...) |
 | **Concept labs** | Predict → run → explain experiments, including broken code whose error code you must predict first |
 | **Requirements / Milestones** | Testable behaviour, plus a *Think first* design question and a *Checkpoint* question per milestone |
-| **Implementation guidance** | Signatures and trade-offs only, the compiler errors you will hit and why the compiler is right, then escalating hints in `<details>` blocks |
+| **Implementation guidance** | Signatures and trade-offs only, the compiler errors you will hit and why the compiler is right, then escalating collapsible hints |
 | **Acceptance criteria** | Tests, `clippy -D warnings`, Miri, allocation and performance checks where relevant |
 | **Reflection** | Questions to answer in your own `DESIGN.md`. If you cannot explain it, you have not learned it |
 | **Stretch goals** | Deeper concepts and previews of later modules |

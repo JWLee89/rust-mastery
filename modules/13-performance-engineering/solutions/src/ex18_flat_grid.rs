@@ -231,7 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn regions_match_aoc_2024_day12_example() {
+    fn regions_match_example() {
         // Region sizes from the puzzle's first example: A=4, B=4, C=4, D=1, E=3 (in order of first cell).
         let g = Grid::parse(SAMPLE.as_bytes()).unwrap();
         assert_eq!(g.regions(), vec![4, 4, 4, 1, 3]);

@@ -204,6 +204,12 @@ for m in modules:
         if os.path.exists(os.path.join(root, p)):
             key = f"module-{n}" if f == "README.md" else f"module-{n}-{f[:-3]}"
             parts.append((p, key, role))
+# extra projects: index as a top-level chapter, each project one level below it
+if os.path.exists(os.path.join(root, "projects", "README.md")):
+    parts.append(("projects/README.md", "projects", "top"))
+    for f in sorted(glob.glob(os.path.join(root, "projects", "[0-9][0-9]-*.md"))):
+        rel = "projects/" + os.path.basename(f)
+        parts.append((rel, "project-" + os.path.basename(f)[:2], "mod-sub"))
 parts += [("CHEATSHEET.md", "cheatsheet", "top"), ("PROGRESS.md", "progress", "top")]
 key_of = {p: k for p, k, _ in parts}
 

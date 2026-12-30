@@ -3,7 +3,7 @@
 //! **Difficulty:** ★★★
 //!
 //! **Goal:** a `HashSet<usize>` spends ~16+ bytes per member plus hashing. When members are
-//! small dense integers (node ids, grid cells, "visited" flags, AoC valve masks), a bitset spends
+//! small dense integers (node ids, grid cells, "visited" flags, valve masks), a bitset spends
 //! **one bit**, and set operations become word-wide `|`, `&`, `& !` that process 64 members per
 //! instruction (more with SIMD). Implement a growable bitset with fast iteration over members.
 //!

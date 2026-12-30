@@ -112,7 +112,7 @@ fn count_unsorted(text: &str) -> Vec<(String, usize)> {
 }
 
 // Alternative approaches:
-// - If words never need cleaning (e.g. AoC input split on spaces), key the map by `&str`
+// - If words never need cleaning (e.g. trusted input split on spaces), key the map by `&str`
 //   slices borrowed from the input: zero allocations per word, even for new words.
 // - A faster hasher (ex15, FxHash/ahash) is the next easy win: SipHash dominates the profile
 //   once the allocations are gone.

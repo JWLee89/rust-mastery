@@ -121,7 +121,7 @@ pub fn word_freq_std(text: &str) -> HashMap<&str, usize> {
 //   algorithm), `ahash::AHashMap` (AES-based, fast and DoS-resistant-ish), or `foldhash`
 //   (what `hashbrown` uses by default today).
 // - Never use a non-randomised hasher for maps keyed by attacker-controlled data (HTTP headers,
-//   user names): an attacker can force every key into one bucket. AoC input is not an attacker.
+//   user names): an attacker can force every key into one bucket. Trusted input is not an attacker.
 // - Keys that are already uniformly random (UUIDs, hashes) can use an identity hasher.
 
 #[cfg(test)]
