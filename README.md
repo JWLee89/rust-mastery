@@ -120,6 +120,29 @@ typestate, RAII, strategy, state, command, observer, iterator, visitor, decorato
 composite, facade, concurrency and async patterns, an anti-pattern catalogue, and a decision guide).
 Read them after building a project, then refactor your own code with their exercises.
 
+### Building the PDF
+
+The PDF is not stored in the repo (it is about 66 MB). Generate it locally from the markdown:
+
+```sh
+# one-time setup (macOS)
+brew install pandoc            # pandoc 3.x
+# Google Chrome must be installed (used headless to print the PDF); python3 is also required.
+
+scripts/build_pdf.sh           # writes rust-mastery-curriculum.pdf in the repo root (about 1,200 pages)
+```
+
+The script combines the root docs, every module, [projects/](projects/README.md) and
+[design/](design/README.md) into `build/combined.md`, renders it to HTML with pandoc, and prints it with
+headless Chrome. No LaTeX is needed. Intermediate files go in `build/` (git-ignored) and the PDF itself is
+git-ignored. Override tool locations if needed:
+
+```sh
+PANDOC=/path/to/pandoc CHROME="/path/to/chrome" scripts/build_pdf.sh
+```
+
+On Linux set `CHROME` to your `google-chrome` or `chromium` binary. It takes a minute or two.
+
 ### The `kata/` crate
 
 `kata/` is your workspace member for drills. Empty `kata/src/lib.rs`, start a timer, write the drill and
